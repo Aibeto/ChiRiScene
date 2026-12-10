@@ -489,8 +489,14 @@ fn run_core(sh: &Shell, level: LtoLevel, fallback_allowed: bool) -> Result<()> {
         "CHIRI_LTO_FALLBACK",
         if fallback_allowed { "1" } else { "0" },
     );
-    // push_env 在当前作用域内设置环境变量，离开作用域自动恢复
-    let _env = sh.push_env("RUSTFLAGS", "-C default-linker-libraries");
+    // PGO：显式提供已校验的 sample profile 才启用，缺省构建行为不变。
+    // 使用 target 专用 RUSTFLAGS，避免把 rlib 路径传给 host build script；
+    // `profile-use` 是 instr 格式，sample profile 必须用 `profile-sample-use`。
+    let rustflags = core_rustflags(env::var("CHIRI_PGO_PROFILE").ok())?;
+    // push_env 在当前作用域内设置环境变量，离开作用域自动恢复。
+    // 不能设 RUSTFLAGS：它也会进入 host build script；PGO 只能走 target-specific
+    // RUSTFLAGS，命中 aarch64-linux-android 的 rustc 单元。
+    let _env = sh.push_env("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", rustflags);
     // 不写 `+<spec>`：`+` 的优先级高于仓库根的 rust-toolchain.toml，
     // 一旦这里钉的 spec 与文件不同（例如 `+nightly` 浮动 vs 文件里钉的日期版），
     // 就会解析到两个不同的编译器，共用 target/ 时整片报 E0514。
@@ -501,6 +507,19 @@ fn run_core(sh: &Shell, level: LtoLevel, fallback_allowed: bool) -> Result<()> {
     )
     .run()?;
     Ok(())
+}
+
+fn core_rustflags(pgo_profile: Option<String>) -> Result<String> {
+    const BASE: &str = "-C default-linker-libraries";
+    let Some(raw) = pgo_profile.filter(|v| !v.trim().is_empty()) else {
+        return Ok(BASE.to_string());
+    };
+    let path = PathBuf::from(raw);
+    if !path.is_file() {
+        anyhow::bail!("CHIRI_PGO_PROFILE 不存在: {}", path.display());
+    }
+    println!("PGO: 使用 sample profile {}", path.display());
+    Ok(format!("{BASE} -Cprofile-sample-use={}", path.display()))
 }
 
 fn build_webui(sh: &Shell) -> Result<()> {
@@ -645,6 +664,31 @@ mod tests {
         fs::write(root.join("x.yml"), "a: 1\n# tail comment").unwrap();
         strip_comments(&root);
         assert_eq!(fs::read_to_string(root.join("x.yml")).unwrap(), "a: 1\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 未给 PGO profile 时不得改变历史 RUSTFLAGS。
+    #[test]
+    fn pgo_profile_is_opt_in() {
+        assert_eq!(core_rustflags(None).unwrap(), "-C default-linker-libraries");
+        assert_eq!(
+            core_rustflags(Some("  ".to_string())).unwrap(),
+            "-C default-linker-libraries"
+        );
+    }
+
+    /// 显式 profile 必须存在且使用 sample-profile 选项。
+    #[test]
+    fn pgo_profile_requires_existing_file() {
+        let root = Path::new("target").join("xtask-pgo-test");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let profile = root.join("chiri.profdata");
+        fs::write(&profile, b"profile").unwrap();
+        let flags = core_rustflags(Some(profile.display().to_string())).unwrap();
+        assert!(flags.contains("-Cprofile-sample-use="));
+        assert!(flags.contains("chiri.profdata"));
+        assert!(core_rustflags(Some(root.join("missing").display().to_string())).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 }
