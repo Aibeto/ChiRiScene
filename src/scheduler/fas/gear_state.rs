@@ -193,6 +193,10 @@ impl FasController {
 
             if self.upgrade_cooldown == 0 {
                 let confirm = scale_frames(self.cfg.upgrade_confirm_frames, tfps);
+                // 低 perf 升档只允许跨一个中间档（60→90、90→120）；禁止 60→120/144 这类
+                // 无帧率证据的两档跳跃。游戏锁 60 时曾因这两条路径反复 60↔120（3 秒级），
+                // 只提高目标与频率，并不会让游戏多产帧。
+                let modest_gap = next - tfps <= 30.0;
                 if recent30 >= next - 10.0 && avg_fps >= tfps * 0.9 && self.fps_window.count() >= 60
                 {
                     self.upgrade_confirm_frames += 1;
@@ -205,7 +209,8 @@ impl FasController {
                             dampen: scale_frames(self.cfg.gear_dampen_frames, next),
                         };
                     }
-                } else if avg_fps >= tfps - 5.0
+                } else if modest_gap
+                    && avg_fps >= tfps - 5.0
                     && self.perf_index < 0.50
                     && self.fps_window.count() >= 90
                     && !self.downgrade_boost_active
@@ -220,7 +225,8 @@ impl FasController {
                     }
                 // 低 perf 稳帧升档路径：打破「频率被压住 → 帧率上不去 → 升不了档」死锁
                 // perf 低说明频率有余量，稳帧跑满当前目标即使 recent30 未达 next-10 也给机会；门槛 0.40
-                } else if avg_fps >= tfps - 2.0
+                } else if modest_gap
+                    && avg_fps >= tfps - 2.0
                     && self.perf_index < 0.40
                     && self.fps_window.count() >= 90
                     && self.fps_window.stddev() < tfps * 0.08

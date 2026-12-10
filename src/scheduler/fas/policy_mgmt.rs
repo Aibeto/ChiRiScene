@@ -114,8 +114,7 @@ impl FasController {
                             .iter()
                             .any(|&g| (g - self.current_target_fps).abs() < 0.5)
                         {
-                            self.current_target_fps =
-                                self.fps_gears.iter().copied().fold(60.0_f32, f32::max);
+                            self.current_target_fps = self.initial_target_gear();
                         }
                     }
                 }
@@ -144,8 +143,7 @@ impl FasController {
                     .iter()
                     .any(|&g| (g - self.current_target_fps).abs() < 0.5)
                 {
-                    self.current_target_fps =
-                        self.fps_gears.iter().copied().fold(60.0_f32, f32::max);
+                    self.current_target_fps = self.initial_target_gear();
                 }
             }
         }
@@ -503,11 +501,7 @@ impl FasController {
             self.policies.push(policy);
         }
 
-        self.current_target_fps = *self
-            .fps_gears
-            .iter()
-            .reduce(|a, b| if a > b { a } else { b })
-            .unwrap_or(&60.0);
+        self.current_target_fps = self.initial_target_gear();
         self.reset_runtime();
         self.refresh_cached_values();
         self.init_time = Instant::now();

@@ -206,14 +206,15 @@ impl FasController {
 
     /// 新会话清空帧控制状态，12 个有效新帧完成预热，期间只按簇负载调频
     pub fn reset_frame_feedback(&mut self) {
-        // set_game 已按 per-app 齿轮集合选定目标，这里只抬高非法目标，全局齿轮下保持既定 target
-        let max_gear = self.max_gear();
+        // set_game 已按 per-app 齿轮集合选定目标；非法目标回到最低可用刷新档，
+        // 不能回到 max_gear：高刷档列表常包含 144/185，而游戏实际可能锁 60/120，
+        // 从最高档起步会把实际 60fps 误判为严重掉帧并连续降档/抢救。
         if !self
             .fps_gears
             .iter()
             .any(|gear| (gear - self.current_target_fps).abs() < 0.5)
         {
-            self.current_target_fps = max_gear;
+            self.current_target_fps = self.initial_target_gear();
         }
         self.reset_runtime();
         self.refresh_cached_values();
@@ -334,6 +335,18 @@ impl FasController {
         self.fps_gears.iter().copied().fold(60.0_f32, f32::max)
     }
 
+    /// 首次接管/非法目标回退档：优先 60Hz，再取最小合法游戏档。
+    /// 高刷列表（60/120/144/165/185）只是候选，不能把“列表最大值”当成游戏当前档位。
+    pub(super) fn initial_target_gear(&self) -> f32 {
+        self.fps_gears
+            .iter()
+            .copied()
+            .filter(|gear| *gear >= 60.0)
+            .reduce(f32::min)
+            .or_else(|| self.fps_gears.iter().copied().reduce(f32::min))
+            .unwrap_or(60.0)
+    }
+
     pub(super) fn min_frame_ns(&self) -> u64 {
         (1_000_000_000.0 / self.max_gear()) as u64 / 2
     }
@@ -412,8 +425,7 @@ impl FasController {
                         .iter()
                         .any(|&g| (g - self.current_target_fps).abs() < 0.5)
                     {
-                        self.current_target_fps =
-                            self.fps_gears.iter().copied().fold(60.0_f32, f32::max);
+                        self.current_target_fps = self.initial_target_gear();
                     }
                     self.refresh_cached_values();
                 }
@@ -587,20 +599,15 @@ pub(crate) mod tests {
         ));
 
         controller.upgrade_cooldown = 0;
-        let mut upgraded = false;
         for _ in 0..180 {
-            if matches!(
-                controller.evaluate_gear(60.0, 60.0),
-                GearDecision::Upgrade { target: 120.0, .. }
-            ) {
-                upgraded = true;
-                break;
-            }
+            assert!(
+                !matches!(
+                    controller.evaluate_gear(60.0, 60.0),
+                    GearDecision::Upgrade { target: 120.0, .. }
+                ),
+                "a 60Hz-locked game must not be re-upgraded to 120fps without frame-rate evidence"
+            );
         }
-        assert!(
-            upgraded,
-            "a sustained low-perf opportunity must still permit upgrade after cooldown"
-        );
 
         controller.current_target_fps = 120.0;
         controller.perf_index = 0.55;
@@ -620,6 +627,54 @@ pub(crate) mod tests {
         };
         controller.do_gear_switch(target, perf, dampen);
         assert_eq!(controller.upgrade_cooldown, expected_cooldown * 2);
+    }
+
+    #[test]
+    fn initial_gear_prefers_60hz_over_max_candidate() {
+        let mut controller = controller_with_policy();
+        controller.fps_gears = vec![60.0, 120.0, 144.0, 165.0, 185.0];
+        assert_eq!(controller.initial_target_gear(), 60.0);
+        controller.current_target_fps = 999.0;
+        controller.reset_frame_feedback();
+        assert_eq!(controller.current_target_fps, 60.0);
+    }
+
+    #[test]
+    fn low_perf_upgrade_does_not_skip_two_gears() {
+        let mut controller = controller_with_policy();
+        controller.fps_gears = vec![60.0, 90.0, 120.0, 144.0];
+        controller.current_target_fps = 60.0;
+        controller.perf_index = 0.30;
+        for _ in 0..90 {
+            controller.fps_window.push(60.0);
+        }
+        let mut upgraded = false;
+        for _ in 0..180 {
+            if matches!(
+                controller.evaluate_gear(60.0, 60.0),
+                GearDecision::Upgrade { target: 90.0, .. }
+            ) {
+                upgraded = true;
+                break;
+            }
+        }
+        assert!(
+            upgraded,
+            "a 30fps gap is allowed; only multi-gear low-perf jumps are blocked"
+        );
+
+        controller.current_target_fps = 60.0;
+        controller.perf_index = 0.30;
+        controller.upgrade_confirm_frames = 0;
+        for _ in 0..180 {
+            assert!(
+                !matches!(
+                    controller.evaluate_gear(60.0, 60.0),
+                    GearDecision::Upgrade { target: 120.0, .. }
+                ),
+                "60→120 without >=110fps evidence must remain blocked"
+            );
+        }
     }
 
     #[test]
@@ -771,7 +826,11 @@ pub(crate) mod tests {
         assert_eq!(controller.current_fps(), None);
         assert_eq!(controller.jank_streak, 0);
         assert_eq!(controller.ema_actual_ms, 0.0);
-        assert_eq!(controller.current_target_fps, controller.max_gear());
+        assert_eq!(
+            controller.current_target_fps,
+            controller.initial_target_gear()
+        );
+        assert_eq!(controller.current_target_fps, 60.0);
         assert_eq!(controller.warmup_remaining, FRAME_FEEDBACK_WARMUP_FRAMES);
     }
 
