@@ -94,6 +94,8 @@ fn main() -> Result<()> {
 
     let log_dir = root.join("logs");
     // 启动归档：上一轮 logs/ 与 devimp/ 重命名后交子线程异步打包为 logd/<ts>.tar.zst 与 logd/devimp_<ts>.tar.zst
+    // PGO 目录先剔除未登记的半截样本，避免日志门限杀进程后把不可用 perf.data 带入快照
+    pgo::prepare_archive(&root);
     // zstd 级别 2、6 线程，失败回落保留 .tar；完成后各自预算清理（>128MB 删最旧到<96MB）；必须在 logger::init 之前执行
     let (archived_zip, archived_devimp) = logger::archive_on_startup(&root);
     std::fs::create_dir_all(&log_dir)?;

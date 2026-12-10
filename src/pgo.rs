@@ -1,11 +1,13 @@
 //! pgo.rs: [probe] [sample] [manifest] [prune] [hot]
-//! PGO 采样（长期任务）：优先 CoreSight ETM，失败回退 cpu-cycles 采样，再失败则关闭并在 REPROBE_SECS 后重试。
+//! PGO 采样（长期任务）：优先 CoreSight ETM，失败回退 cpu-cycles 采样，再失败则关闭并在 REPROBE_SECS 后重试；
+//! `cpu-cycles` 使用 `--no-inherit`，只采 daemon 自身，不把 `dumpsys` 等子进程混进代码布局 profile。
 //! 全程事件驱动——开关热重载、屏态变化、采样进程退出、到点这四类判断各有真实信号源，管理器只在这些事件上被唤醒，
 //! 代码里没有任何 sleep 或 tick 轮询；息屏期间线程无限期挂起，CPU 占用严格为 0。
 //! 产物落 logs/pgo/，随启动归档（logs/ 整体打包）进 logd/<ts>.tar.zst，离线换算用，daemon 自身不做 profile 解析。
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Condvar, Mutex, MutexGuard};
@@ -123,21 +125,33 @@ struct Session {
     path: PathBuf,
     /// 本轮档位
     tier: u8,
+    /// 采样开始时前台包（`-` = 非 ChiRi 或未识别），写入 manifest 供离线按场景筛选
+    foreground: String,
     /// 起采时刻（写 manifest 的 dur 用它实测值）
     started: Instant,
     /// reaper 的完成信号
-    done: Receiver<()>,
+    done: Receiver<std::io::Result<ExitStatus>>,
 }
 
 impl Session {
-    /// 是否已收尾（reaper 已 wait 返回；发送端被丢弃也按已收尾处理，避免卡死）
-    fn finished(&self) -> bool {
-        !matches!(self.done.try_recv(), Err(TryRecvError::Empty))
+    /// 返回收尾结果：None = 仍在采样，Some = reaper 已完成（发送端被丢弃也按完成处理，避免卡死）
+    fn completion(&self) -> Option<std::io::Result<ExitStatus>> {
+        match self.done.try_recv() {
+            Ok(result) => Some(result),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                // 成功信号先写入再断开；try_recv 一侧读取后才会看到断开。
+                // 这里只可能出现在发送端未送达就退出，保守按失败处理。
+                Some(Err(std::io::Error::other(
+                    "pgo reaper exited without status",
+                )))
+            }
+        }
     }
 
     /// 中止本轮采样：先 SIGINT 让 simpleperf 收尾，超时强杀；产物由调用方丢弃
     fn stop(&self) {
-        if self.finished() {
+        if self.completion().is_some() {
             return;
         }
         // SAFETY: kill 只读 pid 与信号值，失败返回 -1（进程已退出时为 ESRCH），不产生未定义行为
@@ -169,6 +183,39 @@ pub fn spawn(root: PathBuf) {
     }
 }
 
+/// 启动归档前封存 PGO 目录：只允许 manifest 已登记的完整文件进入日志快照。
+/// 日志门限触发的 `exit(0)` 会杀掉正在采样的 simpleperf，留下未登记 `perf_*.data`
+/// 与 `TemporaryFile-*`；这些半截文件不能参与离线 profile。
+pub fn prepare_archive(root: &Path) {
+    let dir = root.join(DIR_REL);
+    let registered = registered_samples(&dir);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let sample = name.starts_with("perf_") && name.ends_with(".data");
+        let transient = name.starts_with(".probe_")
+            || name.starts_with("TemporaryFile-")
+            || name == format!("{MANIFEST}.tmp");
+        if (sample && !registered.contains(&name)) || transient {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+fn registered_samples(dir: &Path) -> HashSet<String> {
+    std::fs::read_to_string(dir.join(MANIFEST))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| {
+            line.split_whitespace()
+                .find_map(|field| field.strip_prefix("file="))
+                .map(str::to_string)
+        })
+        .collect()
+}
+
 /// 管理器主循环：只判态、起会话、等事件，没有任何 sleep
 fn run(dir: PathBuf) {
     let _ = std::fs::create_dir_all(&dir);
@@ -194,9 +241,9 @@ fn run(dir: PathBuf) {
 
         // [session] 会话进行中：等 reaper 事件，不查子进程状态
         if let Some(s) = session.as_ref() {
-            if s.finished() {
+            if let Some(completion) = s.completion() {
                 let s = session.take().expect("session just checked");
-                settle(&dir, &s);
+                settle(&dir, &s, completion);
                 next_at = Some(Instant::now() + Duration::from_secs(IDLE_SECS));
             } else {
                 wait_until(None, seen);
@@ -316,6 +363,10 @@ fn start(dir: &Path, tier: u8) -> Option<Session> {
         "cpu-cycles"
     };
     let path = dir.join(format!("perf_{}.data", epoch_ms()));
+    let foreground = {
+        let pkg = crate::monitor::app_detect::get_current_package();
+        if pkg.is_empty() { "-".to_string() } else { pkg }
+    };
     let mut cmd = Command::new(SIMPLEPERF);
     cmd.arg("record")
         .arg("-e")
@@ -327,6 +378,12 @@ fn start(dir: &Path, tier: u8) -> Option<Session> {
     if tier != TIER_ETM {
         cmd.arg("-f").arg(SAMPLE_FREQ.to_string());
     }
+    // 子进程（典型是 dumpsys）不属于待优化的 daemon 代码布局；
+    // ETM 与 cpu-cycles 均只采 daemon 自身，保留子进程会稀释 chiri 自身热度。
+    cmd.arg("--no-inherit");
+    // simpleperf 默认在当前目录创建 `TemporaryFile-XXXXXX`；若设到 logs/pgo，归档会把
+    // 正在写入的临时文件也带走。固定到系统临时目录，避免污染 PGO 快照。
+    cmd.env("TMPDIR", "/data/local/tmp");
     cmd.arg("-o")
         .arg(&path)
         .stdin(Stdio::null())
@@ -371,8 +428,7 @@ fn start(dir: &Path, tier: u8) -> Option<Session> {
         .name("pgo-reaper".to_string())
         .spawn(move || {
             let mut child = child;
-            let _ = child.wait();
-            let _ = tx.send(());
+            let _ = tx.send(child.wait());
             notify();
         });
     if let Err(e) = spawned {
@@ -405,20 +461,22 @@ fn start(dir: &Path, tier: u8) -> Option<Session> {
         pid,
         path,
         tier,
+        foreground,
         started,
         done,
     })
 }
 
 /// 收尾一轮采样：空产物丢弃，有效产物写 manifest 并做预算清理
-fn settle(dir: &Path, s: &Session) {
+fn settle(dir: &Path, s: &Session, completion: std::io::Result<ExitStatus>) {
     let size = std::fs::metadata(&s.path).map(|m| m.len()).unwrap_or(0);
     let name = s
         .path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if size < MIN_SAMPLES_BYTES {
+    let success = completion.is_ok_and(|status| status.success());
+    if !success || size < MIN_SAMPLES_BYTES {
         let _ = std::fs::remove_file(&s.path);
         log::debug!(
             "{}",
@@ -429,7 +487,11 @@ fn settle(dir: &Path, s: &Session) {
         );
         return;
     }
-    append_manifest(dir, &name, s, size);
+    if !append_manifest(dir, &name, s, size) {
+        // 无清单的样本不能进入 PGO 数据源，删掉以免孤儿文件随归档和预算清理反复出现
+        let _ = std::fs::remove_file(&s.path);
+        return;
+    }
     log::info!(
         "{}",
         t_with_args(
@@ -446,8 +508,7 @@ fn discard(s: &Session) {
 }
 
 /// 追加一行 manifest：离线换算要看的是「哪轮、什么档、多大、多久」，soc/kernel/exe 用于跨版本比对时确认同源
-fn append_manifest(dir: &Path, name: &str, s: &Session, size: u64) {
-    use std::io::Write;
+fn append_manifest(dir: &Path, name: &str, s: &Session, size: u64) -> bool {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -471,7 +532,7 @@ fn append_manifest(dir: &Path, name: &str, s: &Session, size: u64) {
         })
         .unwrap_or_else(|| "unknown".to_string());
     let line = format!(
-        "ts={} file={} tier={} size={} dur={} freq={} soc={} kernel={} exe={}\n",
+        "ts={} file={} tier={} size={} dur={} freq={} soc={} kernel={} exe={} fg={}\n",
         ts,
         name,
         s.tier,
@@ -480,25 +541,24 @@ fn append_manifest(dir: &Path, name: &str, s: &Session, size: u64) {
         SAMPLE_FREQ,
         soc,
         kernel,
-        exe
+        exe,
+        s.foreground
     );
-    match std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join(MANIFEST))
-    {
-        Ok(mut f) => {
-            if let Err(e) = f.write_all(line.as_bytes()) {
-                log::warn!(
-                    "{}",
-                    t_with_args(
-                        "pgo-manifest-failed",
-                        &fluent_args!("error" => e.to_string())
-                    )
-                );
-            }
-        }
+    let manifest = dir.join(MANIFEST);
+    let mut current = std::fs::read_to_string(&manifest).unwrap_or_default();
+    if current.contains(&format!("file={name} ")) {
+        current = current
+            .lines()
+            .filter(|line| !line.split_whitespace().any(|f| f == format!("file={name}")))
+            .map(|line| format!("{line}\n"))
+            .collect();
+    }
+    current.push_str(&line);
+    let staged = dir.join(format!("{MANIFEST}.new"));
+    match std::fs::write(&staged, current).and_then(|()| std::fs::rename(&staged, &manifest)) {
+        Ok(()) => true,
         Err(e) => {
+            let _ = std::fs::remove_file(&staged);
             log::warn!(
                 "{}",
                 t_with_args(
@@ -506,6 +566,7 @@ fn append_manifest(dir: &Path, name: &str, s: &Session, size: u64) {
                     &fluent_args!("error" => e.to_string())
                 )
             );
+            false
         }
     }
 }
@@ -523,7 +584,8 @@ fn prune_keep(sizes: &[u64]) -> Vec<bool> {
     keep
 }
 
-/// 清理 logs/pgo/：只认 perf_*.data，按 mtime 新→旧保留限量产物，其余删除
+/// 清理 logs/pgo/：只认 perf_*.data，按 mtime 新→旧保留限量产物，其余删除；
+/// manifest 同步收窄到仍存在的文件，避免已删除轮次继续被离线工具当作有效样本。
 fn prune(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -545,9 +607,31 @@ fn prune(dir: &Path) {
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
     let sizes: Vec<u64> = found.iter().map(|(_, len, _)| *len).collect();
     let keep = prune_keep(&sizes);
+    let mut kept_files = std::collections::HashSet::new();
     for (i, (_, _, path)) in found.iter().enumerate() {
         if !keep[i] {
             let _ = std::fs::remove_file(path);
+        } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            kept_files.insert(name.to_string());
+        }
+    }
+    let manifest_path = dir.join(MANIFEST);
+    if let Ok(text) = std::fs::read_to_string(&manifest_path) {
+        let filtered: String = text
+            .lines()
+            .filter(|line| {
+                let Some(name) = line
+                    .split_whitespace()
+                    .find_map(|field| field.strip_prefix("file="))
+                else {
+                    return false;
+                };
+                kept_files.contains(name)
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        if filtered != text {
+            let _ = std::fs::write(&manifest_path, filtered);
         }
     }
 }
@@ -562,7 +646,15 @@ fn epoch_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_FILES, MAX_FILES_BYTES, prune_keep};
+    use super::{MANIFEST, MAX_FILES, MAX_FILES_BYTES, prepare_archive, prune, prune_keep};
+    use std::path::PathBuf;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("chiri-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
 
     /// 份数上限：超过 MAX_FILES 的部分一律不保留
     #[test]
@@ -593,5 +685,57 @@ mod tests {
     fn prune_keep_keeps_small_sets() {
         assert!(prune_keep(&[]).is_empty());
         assert_eq!(prune_keep(&[10]), vec![true]);
+    }
+
+    #[test]
+    fn prepare_archive_drops_unregistered_samples_and_temporary_files() {
+        let root = temp_dir("pgo-prepare");
+        let pgo = root.join("logs/pgo");
+        std::fs::create_dir_all(&pgo).unwrap();
+        std::fs::write(
+            pgo.join(MANIFEST),
+            "ts=1 file=perf_1.data tier=2 size=8 dur=120 freq=1000\n",
+        )
+        .unwrap();
+        std::fs::write(pgo.join("perf_1.data"), b"PERFILE2").unwrap();
+        std::fs::write(pgo.join("perf_2.data"), b"PERFILE2").unwrap();
+        std::fs::write(pgo.join("TemporaryFile-test"), b"tmp").unwrap();
+        std::fs::write(pgo.join(".probe_cpu_cycles_1.data"), b"tmp").unwrap();
+        prepare_archive(&root);
+        assert!(pgo.join("perf_1.data").exists());
+        assert!(!pgo.join("perf_2.data").exists());
+        assert!(!pgo.join("TemporaryFile-test").exists());
+        assert!(!pgo.join(".probe_cpu_cycles_1.data").exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn prune_removes_manifest_entries_for_deleted_samples() {
+        let dir = temp_dir("pgo-prune");
+        std::fs::write(
+            dir.join(MANIFEST),
+            "ts=1 file=perf_1.data tier=2\n\
+             ts=2 file=perf_2.data tier=2\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("perf_1.data"), vec![0u8; 1024]).unwrap();
+        std::fs::write(dir.join("perf_2.data"), vec![0u8; 1024]).unwrap();
+        // 构造 25 份，使计数上限触发；保留最新文件名依赖 mtime，这里只核 manifest 不留下不存在项
+        for i in 0..(MAX_FILES + 2) {
+            std::fs::write(dir.join(format!("perf_{i}.data")), vec![0u8; 4]).unwrap();
+        }
+        prune(&dir);
+        let manifest = std::fs::read_to_string(dir.join(MANIFEST)).unwrap();
+        for line in manifest.lines() {
+            let file = line
+                .split_whitespace()
+                .find_map(|f| f.strip_prefix("file="))
+                .unwrap();
+            assert!(
+                dir.join(file).exists(),
+                "manifest keeps missing file {file}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
