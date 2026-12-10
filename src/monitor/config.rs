@@ -100,6 +100,11 @@ pub struct RulesConfig {
     /// activity 由全局采样器（`ActivitySampler`，屏幕亮且前台有效时按节流采样，不限 FAS）与 FAS 窗口探针共同刷新，未采到（空）时自动回退
     #[serde(default = "crate::utils::default_true")]
     pub activity_aware: bool,
+    /// Activity 级 boost 规则的驻留上限（秒，0 = 关闭）：只约束 `app_modes` 命中的 boost，
+    /// 到期回退到包名级/全局模式。用于“启动页只在前 N 秒需要性能、后续整段会话不该持续 boost”
+    /// 这类实测形态；包名级 boost 不受影响。
+    #[serde(default)]
+    pub activity_boost_ttl_secs: u64,
     /// [activity_params] Activity 级**参数**覆盖（键与 `app_modes` 同一套 activity 键写法）：在模式之上再叠一层参数微调，
     /// 与 `app_modes` 的模式选择**正交**——`app_modes` 决定「用哪套参数」，本段决定「在这套参数上再改哪几个字段」。
     /// 未命中/`activity_aware` 关闭/值为空时完全不介入（与加该字段前逐位一致），故现有规则无需改动。

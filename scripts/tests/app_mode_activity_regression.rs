@@ -104,7 +104,7 @@ fn activity_key_is_exact_not_prefix_match() {
 // ---------------------------------------------------------------------------
 // `determine_mode` 里特调白名单是 activity 查表之外的**包名级早退**，历史上先于 activity；
 // 带 activity-first 的条目改为「查到 activity 规则就让位」。这里镜像新的判定顺序，锁住三条契约：
-//   1) 条目未声明标志位 → 包名回退优先（bili 现状，逐位不变）
+//   1) 条目未声明标志位 → 包名回退优先（未声明标志位的特调条目逐位不变）
 //   2) 声明了标志位但本轮没有 activity 规则 → 仍用包名回退（播放页靠它兜底）
 //   3) 声明了标志位且有 activity 规则 → 用 activity 规则（详情页拉回 default）
 
@@ -128,18 +128,28 @@ fn select_with_special<'a>(
             return Some(fallback.to_string());
         }
     }
-    activity_mode
-        .or_else(|| app_modes.get(package))
-        .cloned()
+    activity_mode.or_else(|| app_modes.get(package)).cloned()
 }
 
 #[test]
 fn special_entry_without_flag_keeps_package_fallback_priority() {
-    // 历史行为：白名单包整包进特调，rules.yaml 里的 activity 规则写而不生效（bili 现状，勿改）
+    // 历史行为：未声明 activity-first 的白名单包整包进特调，activity 规则不参与
     let m = modes(&[(ACT, "default")]);
     assert_eq!(
         select_with_special(&m, PKG, ACT, true, Some(("playback", false))).as_deref(),
         Some("playback")
+    );
+}
+
+#[test]
+fn bili_activity_first_yields_to_interactive_page_rule() {
+    let pkg = "tv.danmaku.bili";
+    let act = "tv.danmaku.bili/com.bilibili.lib.ui.GeneralActivity";
+    let m = modes(&[(act, "default")]);
+    assert_eq!(
+        select_with_special(&m, pkg, act, true, Some(("playback", true))).as_deref(),
+        Some("default"),
+        "B 站交互页必须让位给 default；视频详情页仍可通过包名回退到 playback"
     );
 }
 
@@ -162,7 +172,14 @@ fn activity_first_entry_keeps_fallback_when_activity_unknown() {
         Some("playback")
     );
     assert_eq!(
-        select_with_special(&m, PKG, "com.tencent.qqlive/.PlayerActivity", true, Some(("playback", true))).as_deref(),
+        select_with_special(
+            &m,
+            PKG,
+            "com.tencent.qqlive/.PlayerActivity",
+            true,
+            Some(("playback", true))
+        )
+        .as_deref(),
         Some("playback")
     );
 }

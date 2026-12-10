@@ -61,6 +61,49 @@ pub enum DaemonEvent {
     },
 }
 
+#[cfg(test)]
+mod embedded_rules_tests {
+    #[test]
+    fn embedded_rules_parse_activity_boost_ttl() {
+        let rules = super::embedded_rules();
+        assert!(rules.dynamic_enabled);
+        assert_eq!(rules.activity_boost_ttl_secs, 30);
+        assert_eq!(
+            rules
+                .app_modes
+                .get("tv.danmaku.bili/kntr.common.compose.launcher.UserPortraitVertexActivity")
+                .map(String::as_str),
+            Some("default")
+        );
+        assert_eq!(
+            rules
+                .app_modes
+                .get("com.netease.cloudmusic/.activity.PlayerActivity")
+                .map(String::as_str),
+            Some("reduce")
+        );
+        assert_eq!(
+            rules
+                .app_modes
+                .get("com.android.launcher/.Launcher")
+                .map(String::as_str),
+            Some("reduce")
+        );
+        assert!(
+            rules
+                .activity_params
+                .contains_key("com.autonavi.minimap/com.autonavi.map.activity.SplashActivity")
+        );
+        assert_eq!(
+            rules
+                .app_modes
+                .get("com.microsoft.office.outlook/com.acompli.acompli.CentralActivity")
+                .map(String::as_str),
+            Some("reduce")
+        );
+    }
+}
+
 // [proc_snap]
 /// 每秒全系统 TGID 利用率快照；名称在 aff 输出选定 PID 后按需解析
 pub struct ProcSnap {
@@ -2130,6 +2173,20 @@ mod special_tuned_tests {
         assert!(
             hit.activity_first,
             "腾讯视频条目必须带 activity-first（否则浏览页失去触摸升频）"
+        );
+        assert_eq!(hit.fallback, "playback");
+    }
+
+    #[test]
+    fn bundled_whitelist_contains_bili_activity_first() {
+        let all = parse_special_tuned(SPECIAL_TUNED_TEXT);
+        let hit = all
+            .iter()
+            .find(|e| e.package == "tv.danmaku.bili")
+            .expect("内置 special_tuned.yaml 应含 tv.danmaku.bili 条目");
+        assert!(
+            hit.activity_first,
+            "B 站必须让位给 rules.yaml 的浏览/搜索 activity 规则"
         );
         assert_eq!(hit.fallback, "playback");
     }

@@ -6,6 +6,10 @@
 # [global-switches]
 dynamic_enabled: true
 global_mode: "default"
+# Activity 级 boost 只保留启动/高负载入口的前 30s；到期回退包名级/全局模式。
+# 实测 QQ 的 SplashActivity 键会覆盖整段会话（1210 包 261,931 tick、29.85 Wh），
+# 长驻 boost 会把 idle 地板抬到 0.25 以上；包名级 boost 不受此字段影响。0 = 关闭。
+activity_boost_ttl_secs: 30
 
 app_modes:
 # Activity 级规则：键可写成 `pkg/.SomeActivity`（命中优先于同包名键，示例 `com.tencent.mm/.Chat`）。
@@ -39,11 +43,19 @@ app_modes:
 
   # --- 颗粒度细化：同包内按 activity 分化，脱离包名默认档 ---
   # B 站包名正则 `re:(?i)(bilibili|danmaku\.bili)` 把**全部** activity 锁进 playback，
-  # 但 playback 是给长稳态播放调的（util_smoothing 0.35 强平滑 + headroom 1.05 贴负载），
+  # 但 playback 是给长稳态播放调的（util_smoothing 0.25 强平滑 + headroom 1.0 贴负载），
   # 首页信息流与搜索页是高频滚动/输入场景，强平滑会让升频滞后 → 只把这两类拉回 default，
   # 视频详情/Story/播放类 activity 继续走包名默认的 playback（不写即保留）。
   tv.danmaku.bili/.MainActivityV2: default
   tv.danmaku.bili/com.bilibili.search2.main.BiliMainSearchActivity: default
+  # 1210 包全 Activity 拟合：以下页面 big-tick playback_fps 事件率 1.4%~8.1%，
+  # 视频页为 10.4%~12.2%；交互页继续锁 playback 会失去触摸升频与低平滑跟随。
+  tv.danmaku.bili/kntr.common.compose.launcher.UserPortraitVertexActivity: default
+  tv.danmaku.bili/com.bilibili.app.authorspace.local.LocalAuthorSpaceActivity: default
+  tv.danmaku.bili/com.bilibili.lib.ui.GeneralActivity: default
+  tv.danmaku.bili/com.bilibili.lib.ui.ComposeActivity: default
+  tv.danmaku.bili/.ui.webview.MWebActivity: default
+  tv.danmaku.bili/com.bilibili.biligame.ui.GameCenterHomeActivity: default
 
   # --- 腾讯视频（2026-11-07，配合 special_tuned.yaml 的 activity-first）---
   # 包名回退进 playback（播放页/全屏播放按包名兜底），但已观测到的详情页与启动页是高频短交互：
@@ -56,6 +68,8 @@ app_modes:
   com.tencent.qqlive/.ona.activity.SplashHomeActivity: default
 
   # --- 包名级 reduce：整包只有长稳态一种形态，全包充裕 ---
+  # 网易云非 Player/IconChange 页面仍可能短交互，故这里只把已观测长稳态 activity 降档，
+  # 不改包名级。
   # 阅读器
   com.dragon.read: reduce
   # 阅读/书架
@@ -64,6 +78,19 @@ app_modes:
   # --- Activity 级 reduce：同包内只有这些页面充裕，其余保留包名默认 ---
   # 微信 VoIP 视频通话页
   com.tencent.mm/.plugin.voip.ui.VideoActivity: reduce
+  # 桌面启动器：1210 包 267,184 tick，big util .32 / under 3.28 / f .33；默认档下 heavy
+  # under_cores 最高，且切入桌面是高频短交互，走 reduce 仍保留触摸升频。
+  com.android.launcher/.Launcher: reduce
+  # 音乐播放器 UI、文本对话和图片流：长停留、big under 3.5+，降为 reduce 仍保留触摸升频。
+  com.netease.cloudmusic/.activity.PlayerActivity: reduce
+  com.netease.cloudmusic/.activity.IconChangeDefaultAlias: reduce
+  com.deepseek.chat/.MainActivity: reduce
+  com.perol.pixez/.MainActivity: reduce
+  com.microsoft.office.outlook/com.acompli.acompli.CentralActivity: reduce
+  com.oplus.aimemory/.business.detail.MemoryDetailActivity: reduce
+  com.moondroplab.moondrop.moondrop_app/.MainActivity: reduce
+  sh.haven.app/.MainActivity: reduce
+  com.coolapk.market/.view.photo.PhotoViewV16Activity: reduce
   # 酷安通用容器页（各类二级页共用）
   com.coolapk.market/.view.base.SimpleActivity: reduce
 
@@ -88,6 +115,12 @@ activity_params:
   # 该界面是低频宽稳态（点按/滑动的瞬时尖峰多），把平滑收到 0.45 滤掉尖峰、
   # headroom 收到 0.95（不再外推余量），死区从缺省 0.85 段抬一档减少相邻档往复。
   com.android.incallui/.InCallActivity:
+    util_smoothing: 0.45
+    headroom: 0.95
+    hysteresis: 0.06
+  # 实测 OPlus ROM 的类名是 .OplusInCallActivity；漏这条时只命中间接控层，
+  # 1202/1210 包该 activity 的 big util 0.43~0.48、f/max 0.43~0.49，仍反复翻转。
+  com.android.incallui/.OplusInCallActivity:
     util_smoothing: 0.45
     headroom: 0.95
     hysteresis: 0.06
@@ -135,9 +168,67 @@ activity_params:
   fork.risin42.nagramx/org.telegram.ui.LaunchActivity:
     util_smoothing: 0.5
     headroom: 0.95
-  # 网易云播放页：只滤尖峰
+  # 网易云播放页：降 reduce 后再收尖峰与外推，保留触摸升频。
   com.netease.cloudmusic/.activity.PlayerActivity:
+    util_smoothing: 0.45
+    headroom: 0.95
+    hysteresis: 0.06
+    down_hold_ms: 120
+  # 1210 Activity 全名拟合：B 站交互页拉回 default 后再收 5% headroom，保留触摸兜底。
+  tv.danmaku.bili/.MainActivityV2:
+    util_smoothing: 0.45
+    headroom: 0.95
+  tv.danmaku.bili/com.bilibili.search2.main.BiliMainSearchActivity:
+    util_smoothing: 0.45
+    headroom: 0.95
+  tv.danmaku.bili/kntr.common.compose.launcher.UserPortraitVertexActivity:
+    util_smoothing: 0.45
+    headroom: 0.95
+  tv.danmaku.bili/com.bilibili.app.authorspace.local.LocalAuthorSpaceActivity:
+    util_smoothing: 0.45
+    headroom: 0.95
+  tv.danmaku.bili/com.bilibili.lib.ui.GeneralActivity:
+    util_smoothing: 0.45
+    headroom: 0.95
+  tv.danmaku.bili/com.bilibili.lib.ui.ComposeActivity:
+    util_smoothing: 0.45
+    headroom: 0.95
+  tv.danmaku.bili/.ui.webview.MWebActivity:
+    util_smoothing: 0.45
+    headroom: 0.95
+  # 高德地图主容器在 1202 包显示为 SplashActivity 长驻（22,912 big tick，util .58/f .57）。
+  com.autonavi.minimap/com.autonavi.map.activity.SplashActivity:
+    util_smoothing: 0.45
+    headroom: 0.95
+    hysteresis: 0.06
+  # Edge 浏览器主页/浏览器 Tab：交互为主，保留 default 但压低尖峰放大。
+  com.microsoft.emmx.beta/com.microsoft.ruby.Main:
+    util_smoothing: 0.45
+    headroom: 0.95
+  com.microsoft.emmx.beta/org.chromium.chrome.browser.ChromeTabbedActivity:
+    util_smoothing: 0.45
+    headroom: 0.95
+  # QQ 空间信息流/图库：长列表滚动，平滑尖峰而不改 QQ 默认。
+  com.tencent.mobileqq/com.qzone.reborn.base.QZoneShellActivity:
     util_smoothing: 0.5
+    headroom: 0.95
+  com.tencent.mobileqq/com.qzone.reborn.feedpro.activity.QzoneFriendFeedProActivity:
+    util_smoothing: 0.5
+    headroom: 0.95
+  com.tencent.mobileqq/com.tencent.richframework.gallery.QQGalleryActivity:
+    util_smoothing: 0.5
+    headroom: 0.95
+  # 飞书聊天窗口与主界面：长停留文字/列表交互。
+  com.ss.android.lark/.chatwindow.ChatWindowActivity:
+    util_smoothing: 0.5
+    headroom: 0.95
+  com.ss.android.lark/.main.app.MainActivity:
+    util_smoothing: 0.5
+    headroom: 0.95
+  # 千牛聊天页：49,450 tick、big under 3.11，保留 default，收平滑与外推。
+  com.taobao.qianniu/com.taobao.message.chat.page.chat.ChatActivity:
+    util_smoothing: 0.5
+    headroom: 0.95
   # 剪映类编辑主页：导出尖峰多
   com.trim.app/.MainActivity:
     util_smoothing: 0.45

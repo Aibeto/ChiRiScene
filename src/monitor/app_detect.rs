@@ -605,6 +605,22 @@ fn activity_lookup<'a>(
     app_modes.get(activity)
 }
 
+/// Activity 级 boost 的驻留上限：到期只撤销 activity 层，不撤销同包名规则。
+fn activity_mode_after_ttl<'a>(
+    activity_mode: Option<&'a String>,
+    boost_ttl_secs: u64,
+    activity_age_secs: u64,
+) -> Option<&'a String> {
+    match activity_mode {
+        Some(mode)
+            if boost_ttl_secs > 0 && activity_age_secs >= boost_ttl_secs && mode == "boost" =>
+        {
+            None
+        }
+        other => other,
+    }
+}
+
 /// 特调条目是否让位给显式 activity 规则（纯函数，便于离线回归）
 ///
 /// 三个条件必须同时成立才让位：
@@ -624,7 +640,12 @@ fn special_yields_to_activity(
 /// 模式判定：FAS 白名单 > 特调白名单(activity-first 条目除外) > **Activity 级规则** > app_modes(包名) > 特调映射 > 全局模式
 /// `activity` 为查表键，为空或查不到时完全落回包名级，只有显式配了 `pkg/.Activity` 键才命中 activity 层；
 /// activity-first 条目在查到 activity 规则时让位，用于「播放页特调、浏览页普通调度」这类同包分场景需求
-fn determine_mode(config: &RulesConfig, current_package: &str, activity: &str) -> String {
+fn determine_mode(
+    config: &RulesConfig,
+    current_package: &str,
+    activity: &str,
+    activity_age_secs: u64,
+) -> String {
     // 特调仅 Chiri SoC 且 tuned_profiles.yaml 加载成功时生效；缺配置的机型白名单应用回退 CLG 普通模式调度
     let chiri = crate::common::is_chiri_soc();
     let special_enabled = chiri && crate::common::is_special_tuned_available();
@@ -653,11 +674,17 @@ fn determine_mode(config: &RulesConfig, current_package: &str, activity: &str) -
     // 「只在播放页特调、浏览页回落普通调度」的落点（该标志语义见 common::SpecialTunedEntry::activity_first）。
     // [rules] 前台名与规则键都已归一为主包名，精确查表不做回退链；[activity] 总开关开启、activity 非空且
     // 显式配了 `pkg/.Activity` 键才命中，否则落回包名级（采样器不限 FAS 刷新）
-    let activity_mode = activity_lookup(
+    let activity_rule = activity_lookup(
         &config.app_modes,
         current_package,
         activity,
         config.activity_aware,
+    );
+    let has_activity_rule = activity_rule.is_some();
+    let activity_mode = activity_mode_after_ttl(
+        activity_rule,
+        config.activity_boost_ttl_secs,
+        activity_age_secs,
     );
     if activity_mode.is_some() {
         debug!(
@@ -676,7 +703,7 @@ fn determine_mode(config: &RulesConfig, current_package: &str, activity: &str) -
             if !special_yields_to_activity(
                 entry.activity_first,
                 config.dynamic_enabled,
-                activity_mode.is_some(),
+                has_activity_rule,
             ) {
                 debug!(
                     "{}",
@@ -871,6 +898,8 @@ pub fn app_detection_loop(
     let mut last_process_starttime: Option<u64> = None;
     let mut last_mode = String::new();
     let mut last_activity: Arc<str> = Arc::from("");
+    let mut activity_rule_since = Instant::now();
+    let mut activity_boost_deadline: Option<Instant> = None;
     let mut last_screen_state = true;
 
     // 状态机变量：用于无阻塞防抖
@@ -895,6 +924,8 @@ pub fn app_detection_loop(
                 )
             );
             last_screen_state = current_screen_state;
+            activity_rule_since = Instant::now();
+            activity_boost_deadline = None;
             let _ = tx.send(DaemonEvent::ScreenStateChange(current_screen_state));
 
             if current_screen_state {
@@ -1004,6 +1035,20 @@ pub fn app_detection_loop(
         // 同包内 Activity 变化也要重算模式：Activity 级规则用在页面切换（聊天→视频通话、浏览→播放），activity 不参与 identity/generation，故不能只靠 identity_changed
         let activity_changed =
             activity_observation_changed(identity_changed, &observed_activity, &last_activity);
+        if identity_changed || activity_changed {
+            activity_rule_since = Instant::now();
+            activity_boost_deadline = None;
+        }
+        let activity_age_secs = if identity_changed || activity_changed {
+            0
+        } else {
+            activity_rule_since.elapsed().as_secs()
+        };
+        let boost_ttl_due =
+            activity_boost_deadline.is_some_and(|deadline| Instant::now() >= deadline);
+        if boost_ttl_due {
+            activity_boost_deadline = None;
+        }
 
         // [activity_params] activity 一变化就刷新参数覆盖，**与模式重判解耦**：
         // 同一个 activity 键可以只配参数（不配 app_modes），此时模式不变、但参数必须落地；
@@ -1040,7 +1085,7 @@ pub fn app_detection_loop(
             }
         }
 
-        if identity_changed || force_refresh || activity_changed {
+        if identity_changed || force_refresh || activity_changed || boost_ttl_due {
             if !final_pkg.is_empty() {
                 if activity_changed {
                     debug!(
@@ -1091,10 +1136,27 @@ pub fn app_detection_loop(
                     let _ = pid_tx.send(final_pid as u32);
                 }
                 // 模式判定要读整份规则（global_mode/app_modes/dynamic_enabled/activity_aware），取一次短锁即可；guard 不可跨上方 cgroup 扫描持有，也不缓存整份配置，稳态每轮不碰锁
-                let new_mode = {
+                let (new_mode, activity_boost_rule, boost_ttl_secs) = {
                     let cfg = config_arc.lock().unwrap();
-                    determine_mode(&cfg, &final_pkg, &observed_activity)
+                    let activity_boost_rule = activity_lookup(
+                        &cfg.app_modes,
+                        &final_pkg,
+                        &observed_activity,
+                        cfg.activity_aware,
+                    )
+                    .is_some_and(|mode| mode == "boost");
+                    (
+                        determine_mode(&cfg, &final_pkg, &observed_activity, activity_age_secs),
+                        activity_boost_rule,
+                        cfg.activity_boost_ttl_secs,
+                    )
                 };
+                activity_boost_deadline = (activity_boost_rule
+                    && boost_ttl_secs > 0
+                    && activity_age_secs < boost_ttl_secs)
+                    .then(|| {
+                        Instant::now() + Duration::from_secs(boost_ttl_secs - activity_age_secs)
+                    });
 
                 // force_refresh 只驱动重算模式，模式未变不重发 ModeChange，避免 default->default 冗余；同模式应用切换对 CLG 无影响，但 ChiRi FAS 需热切换 uprobe 目标，故下方补发 PackageSwitch
                 if last_mode != new_mode {
@@ -1135,5 +1197,60 @@ pub fn app_detection_loop(
         }
 
         thread::sleep(Duration::from_millis(1500));
+    }
+}
+
+#[cfg(test)]
+mod activity_ttl_tests {
+    use super::{activity_mode_after_ttl, determine_mode};
+    use crate::monitor::config::RulesConfig;
+
+    #[test]
+    fn activity_boost_expires_but_other_modes_do_not() {
+        let boost = "boost".to_string();
+        let reduce = "reduce".to_string();
+        assert_eq!(activity_mode_after_ttl(Some(&boost), 30, 29), Some(&boost));
+        assert_eq!(activity_mode_after_ttl(Some(&boost), 30, 30), None);
+        assert_eq!(activity_mode_after_ttl(Some(&boost), 0, 999), Some(&boost));
+        assert_eq!(
+            activity_mode_after_ttl(Some(&reduce), 30, 999),
+            Some(&reduce)
+        );
+        assert_eq!(activity_mode_after_ttl(None, 30, 999), None);
+    }
+
+    #[test]
+    fn expired_activity_boost_falls_back_to_package_mode() {
+        let mut cfg = RulesConfig {
+            dynamic_enabled: true,
+            global_mode: "default".to_string(),
+            activity_aware: true,
+            activity_boost_ttl_secs: 30,
+            ..RulesConfig::default()
+        };
+        cfg.app_modes.insert(
+            "com.example.qq/.activity.SplashActivity".to_string(),
+            "boost".to_string(),
+        );
+        cfg.app_modes
+            .insert("com.example.qq".to_string(), "reduce".to_string());
+        assert_eq!(
+            determine_mode(
+                &cfg,
+                "com.example.qq",
+                "com.example.qq/.activity.SplashActivity",
+                29
+            ),
+            "boost"
+        );
+        assert_eq!(
+            determine_mode(
+                &cfg,
+                "com.example.qq",
+                "com.example.qq/.activity.SplashActivity",
+                30
+            ),
+            "reduce"
+        );
     }
 }

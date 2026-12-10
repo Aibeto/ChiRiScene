@@ -28,8 +28,8 @@ re:(?i)arknights:akmode:akmode
 
 # playback 组（视频播放；2026-09-17 8550 日志分析新增：亮屏最大功耗头，
 # 101min/1.27W 占 61% 时间；连续控制贴负载收紧大核组上限）
-# B 站主包
-tv.danmaku.bili:playback:playback
+# B 站主包：视频详情/播放器保留 playback，浏览/搜索/空间页让位给 rules.yaml activity 规则
+tv.danmaku.bili:playback:playback:activity-first
 # 兜底：bilibili 家族（HD/国际版/概念版等，忽略大小写）
 re:(?i)(bilibili|danmaku\.bili):playback:playback
 
