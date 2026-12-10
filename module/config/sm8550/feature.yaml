@@ -17,7 +17,9 @@ IO_Settings:
 CpuIdle:
   current_governor: "menu"
 
-scene_mode_delay_secs: 3000
+# 1210 包 328 个亮->灭窗口：中位 70s、p75 206s，仅 2.1% 达到旧的 3000s。
+# 120s 可覆盖 37.5% 的息屏窗口；通话/蓝牙驻留等长段不再被 50 分钟门槛永久挡在 scenemode 外。
+scene_mode_delay_secs: 120
 
 # [affinity]
 Affinity:
@@ -313,26 +315,28 @@ default:
 # [boost]
 boost:
   cpu_load_governor:
-    up_threshold: 0.55
-    down_threshold: 0.40
+    # 1210 包 QQ boost 占 31.72 Wh，tick 中 util<0.2 的 big 仍占高比例；
+    # 保留 up_rate=1 的响应性，只抬高“何时算重载”的入口并拆掉过高的空转地板。
+    up_threshold: 0.65
+    down_threshold: 0.30
     smoothing_up: 0.95
-    down_rate_limit_ticks: 5
+    down_rate_limit_ticks: 2
     up_rate_limit_ticks: 1
-    headroom_factor: 1.25
+    headroom_factor: 1.10
     headroom_ramp: 0.12
-    perf_floor: 0.40
+    perf_floor: 0.25
     perf_ceil: 1.0
     # 稳态下探关闭（R7 取点：boost 是对功耗宽松档，不主动下探）。boost 的 perf_ceil 拆前拆后都是 1.0，
-    # 且 up_threshold 只有 0.55 → 若开启下探，T = 0.55×0.90 = 0.50 会让常态负载也被下探、削掉 boost 的响应优势，
+    # 且 up_threshold 只有 0.65 → 若开启下探，T = 0.65×0.90 = 0.585 会让常态负载也被下探、削掉 boost 的响应优势，
     # 故此处关闭；关闭后 boost 行为与天花板拆除前逐位一致。
     steady_decay_enabled: false
-    perf_init: 0.60
-    up_jump_threshold: 0.25
+    perf_init: 0.45
+    up_jump_threshold: 0.35
     slow_up_scale: 0.05
-    down_fast_threshold: 0.05
-    spike_jump_threshold: 0.40
-    spike_decay: 0.20
-    # 高位升频门槛：perf_init 0.60 起步即过 gate，确认条件与 reduce/default 同款。
+    down_fast_threshold: 0.10
+    spike_jump_threshold: 0.50
+    spike_decay: 0.15
+    # 高位升频门槛：perf_init 0.45 已低于 gate，升到 0.85 以上才需要核数确认。
     high_zone_gate: 0.85
     high_zone_count: 2
     high_zone_util: 0.90
