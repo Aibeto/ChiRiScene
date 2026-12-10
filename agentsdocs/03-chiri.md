@@ -98,6 +98,14 @@ WebUI 侧：
 
 - **性能优先档 `[perf_lock]`（2026-11-07，`src/fas_types.rs` 的 `perf_lock: bool`，缺省 false）**：`normal/fas/<应用>.yaml` 显式开启后，该应用的 FAS 会话把每个 policy 恒定锁在 `perf_ceil`（=1.0 即硬件最高频），**Perf 自适应全部旁路**——PID 衰减、`apply_steady_decay`、util 软封顶（`ema_fg_util` 200ms 滞后的误压）、开环降频（帧反馈静默时 `update_load_control` 原按 `max(core_utils)` 下探，是 FAS 游戏最典型的 P 锯齿源）、`adjust_target_for_util` 的 target 下压。落点唯一：`policy_mgmt.rs::apply_freqs` 里在 util 软封顶之后、`thermal_cap` 之前执行 `self.perf_index = ceiling; effective_perf = ceiling;`，并令 `load_only = !locked && self.uses_load_control()` 与锁频互斥。**顺序是硬约束**：热降频压顶必须写在锁频之后（内核热限频的安全边界不能被锁频档击穿，`scripts/tests/fas_perf_tier_regression.rs` 的 `lock_applies_before_thermal_cap` 守这条）。开启时 `load_policies` 打 i18n `fas-perf-lock` 留痕（日志里 P 恒 1.00 是意图不是 PID 失效），`reload_rules` 支持热重载。**配套约定**：单档 `fps_gears`（如终末地 `[60.0]`）让 `next_gear/prev_gear` 恒 None，齿轮机升/降两段整段不执行，顺手掐掉「降档加速把 P 硬压到 ≤0.90」与「原生档识别 60↔120 翻面」两条已观测掉频来源。首个使用者 = `com.hypergryph.endfield`（用户 2026-11-07 指令：忽略功耗、绝对流畅）。代价是功耗与温升，故**逐应用显式开启、禁止改缺省值**。
 
+- **FAS 起始档与低 perf 升档（2026-12-10 修）**：接管/热重载/非法目标回退一律走
+  `initial_target_gear()`——取齿轮表中**最小 ≥60Hz** 的档，而不是 `max_gear`。依据：
+  1127/1129/1202/1210 四包同机日志共 43 次 `设置游戏` 记录全部以 185fps 起步，而 sgame
+  实际长期 60/120，随后 185→165→144→120→60 连降。`gear_state::evaluate_gear` 的两条
+  低 perf 升档新增 `modest_gap = next - tfps <= 30.0`：只允许跨一个中间档（60→90、90→120），
+  60→120 必须由 overshoot 或 `recent30 >= 110` 给出真实帧证据。回退 = 起始档改回
+  `max_gear`，并删两处 `modest_gap &&`；上机判据见 `07-todos.md` 的 2026-12-10 节。
+
 ### CLG 调频语义（动态上限制）
 
 - CLG 不再锁频 min=max，改为 schedutil 动态上限：接管时把 `scaling_min_freq` 一次性压到硬件最低，之后只写 `scaling_max_freq`（CLG 决定性能上限），schedutil 在 \[硬件最低, 上限] 内按瞬时负载自主调频，空闲间隙内核微秒级降频到地板，消除锁频方案"采样间隔（160ms）内频率下不来"的空转发热（8550 实测主要热源）。

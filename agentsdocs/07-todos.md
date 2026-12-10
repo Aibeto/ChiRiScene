@@ -8,6 +8,104 @@
 >
 > **2026-10-20 二次整理**：本文件只留「还没做 / 等拍板」的条目。已完成项、机制说明、硬件基线、环境限制、定案记录已移到对应子块——FAS 机制与定案见 `03-chiri.md`，禁令与教训见 `04-hard-lessons.md`，历史快照判读口径见 `05-maint.md`，内核 / DT 基线与 dtsi 对账见 `06-kernel.md`，构建与本地验证环境见 `01-overview.md`，`soc.yaml` 与前沿表的生成口径见 `02-convention.md`。
 
+### 2026-12-10 四包调度复核（已落地，待真机复核）
+
+> 输入：`logd_1127-031151` / `logd_1129-001701` / `logd_1202-203758` / `logd_1210-164835`。四包均为
+> `ChiRiScene #5 (50302) / sm8550 / PHB110 / kernel 5.15.197`，探针输出留在
+> `devimpbin/_analysis/<tag>/`（main 行数 3,676,168 / 1,788,074 / 4,039,110 / 4,665,177）。
+
+- **FAS 初始目标错误（已改，待真机）**：4 包共 43 次 `设置游戏` 记录全部 `目标=185fps`（sgame 候选档
+  `[60,120,144,165,185]`），而游戏实际长期 60/120。`controllers` 初始化与 `reset_frame_feedback`
+  都用“齿轮列表最大值”，导致启动先按 185 跑、再 185→165→144→120→60 连降。已改为
+  `initial_target_gear()`（优先最小 ≥60Hz 档），`policy_mgmt` 初始化/热重载/非法目标回退同源。
+  回退 = 把四处 `initial_target_gear()` 改回 `max_gear`/`fold(max)`。
+- **60↔120 无证据跳档（已改，待真机）**：档位切换配对计数（`105` = 60→120 / 120→60）：
+  1127 1/2、1129 **75/75**、1202 **36/35**、1210 **70/68**；四包 `gear_switch` 429 次、
+  `native_detect` 175 次、`downgrade_boost` 622 次、`frame_silent` 659 次。根因是
+  `gear_state` 的两条“低 perf 升档”只要求 `avg_fps >= 当前档-5/-2`，允许 60→120 两档跳。
+  已在 `gear_state.rs:199` 加 `modest_gap = next - tfps <= 30.0`，只允许一个中间档；
+  60→120 仍需 overshoot 或 `recent30 >= 110` 的帧率证据。回退 = 删除两处 `modest_gap &&`。
+- **boost 空转地板（已改，待真机）**：1210 包 QQ boost 31.72 Wh（3.32W，34,423 样本），
+  tick 里 `big util<0.2` 仍有 72,648 个；`perf_floor 0.40 / headroom 1.25 / down_rate 5`
+  使轻载也停在高档。SM8550 boost 已改 `up_threshold .65 / down .30 / down_rate 2 /
+  headroom 1.10 / floor .25 / init .45 / jump .35 / down_fast .10 / spike .50/.15`；
+  `up_rate=1`、`smoothing_up=.95` 保留响应性。离线重放同一 844,786 个 boost tick：
+  理想 sink p50 **1593.6→1228.8MHz**、p95 **2803.2→2476.8MHz**、p99 **3187.2→2956.8MHz**；
+  little/big/prime 平均 **1284/2013/1998→1151/1652/1500MHz**，`down` 86,312→157,053，
+  `down_wait` 323,935→142,691。输入 util/频率反馈/功耗未回灌，**不是整机功耗实测**。
+  回退 = 恢复 `feature.yaml` 该段原值。
+- **Activity boost 长驻（已改，待真机）**：1210 `com.tencent.mobileqq/.activity.SplashActivity`
+  261,931 tick、29.85 Wh，Splash 键覆盖整段会话而非启动页；旧条目的“无法判定是否省电”已不成立。
+  新增 `rules.yaml:activity_boost_ttl_secs: 30`，只约束 activity 层 boost，到期回退包名/全局；
+  包名级 boost 不受影响。回退 = 字段改 0（`app_detect.rs` 已按 0 = 旧行为）。
+- **息屏门槛（已改，待真机）**：1210 的 328 个亮→灭窗口里，息屏时长中位 70s、p75 206s，
+  仅 2.1% 达到旧 `scene_mode_delay_secs=3000`；1202 `com.android.bluetooth` 10% 能量、
+  1129 该包 57.6% 样本在息屏。SM8550 改为 120s；scenemode 进入次数/亮屏恢复时延待真机复核。
+  回退 = 改回 3000。注意：1210 息屏通话 `batt_power_w` 均值仅 0.69W，`cpu_dyn` 0.25W，
+  scenemode 对通话的省电上限约 0.2–0.3W，不能把整机 3–4W 归因到调度。
+- **incallui activity 覆盖（已改，待真机）**：1202/1210 实际类名是 `.OplusInCallActivity`
+  （big util .43–.48、f/max .43–.49），已补与 `.InCallActivity` 同参数；息屏 activity 为空时
+  仍靠 scenemode。
+
+- [ ] **上机验收**：① `设置游戏` 的 `目标=` 应为 60（高刷游戏凭帧证据再升档）；② 60→120
+  配对不再出现（允许 60→90→120）；③ QQ Splash 首前台约 30s 后 `boost -> default` 一次且不抖动；
+  ④ `dvpower` 的 QQ boost 段 avg W / Wh 下降；⑤ `scheduler-doze` 在 120s 后进入、亮屏恢复时延
+  <250ms；⑥ 通话 Oplus activity 的 `reason/decision` 不再靠 `.InCallActivity`。任一项失败按上述
+  字段级回退，并保留 `devimpbin/_analysis/*/hotspots.txt` 对照。
+
+### 2026-12-10 第二批场景拟合（已落地，待真机复核）
+
+> 证据 `devimpbin/_analysis/1210-164835/full_activity.txt` 与 `scene_fit.txt`：
+> B 站按 big 簇 `playback_fps` 事件率分层，视频页 **10.4%~12.2%**，交互页 **1.4%~8.1%**。
+
+- **B 站 activity-first（已改）**：`src/chiri/special_tuned.yaml` 的 `tv.danmaku.bili` 加
+  `activity-first`，否则 `rules.yaml` 的浏览/搜索规则永远被 playback 抢先，长期“写而不生效”。
+  新增交互页 default：`UserPortraitVertexActivity`、`LocalAuthorSpaceActivity`、
+  `GeneralActivity`、`ComposeActivity`、`MWebActivity`、`GameCenterHomeActivity`，并对
+  Main/Search 等 default 页收紧 `util_smoothing .45 + headroom .95`。
+  `UnitedBizDetailsActivity` / `UnitedPlaylistActivity` / `StoryVideoActivity` 保持 playback。
+  新增覆盖 59,588 个 big tick；`LightBrowserActivityV2` 事件率 10.2%，与视频页同档，**不拉 default**。
+  回退 = 删 B 站新增 activity 键；彻底回退 = 去掉 whitelist 的 activity-first 标志。
+- **网易云 PlayerActivity（已改）**：1210 单会话 129,227 tick，big util `.51`、under `3.78`、
+  f/max `.51`；四包 package 能量 23.43Wh（1129 无放电样本）。已把该 activity 降到 `reduce`，
+  并设 `util_smoothing .45 / headroom .95 / hysteresis .06 / down_hold 120ms`。
+  回退 = 删 app_modes 的 reduce 行，activity_params 恢复 smoothing .5。
+- **文本/图片长稳态（已改）**：`com.deepseek.chat/.MainActivity` 与
+  `com.perol.pixez/.MainActivity` 降 `reduce`；前者 big util `.41`/under `3.54`，
+  后者 `.43`/`3.77`。回退 = 删两条 activity reduce。
+  同批再加网易云 `IconChangeDefaultAlias`（9,390 tick/under 3.23）、Outlook
+  `CentralActivity`（28,524/3.54）、`com.oplus.aimemory` 详情（8,419/3.66）、
+  `com.moondroplab.../.MainActivity`（5,803/3.65）、`sh.haven.app`（10,182/3.62）、
+  `Coolapk PhotoViewV16`（6,373/3.59）；全部为长停留/低 f-max 页面。
+- **桌面 Launcher（已改）**：1210 `com.android.launcher/.Launcher` 267,184 tick，
+  big util `.32`/under `3.28`/f `.33`，是 all-activity 表里最大的轻载长驻页；
+  activity 改 `reduce`，触摸升频仍可瞬间抬频。回退 = 删该 activity reduce 行。
+- **导航与浏览器（已改）**：高德 1202 的主容器是长驻 `com.autonavi.map.activity.SplashActivity`
+  （22,912 big tick、util `.58`、f/max `.57`）；Edge `com.microsoft.ruby.Main` 与
+  `ChromeTabbedActivity` 同样走交互负载。四条只加 `smoothing .45 / headroom .95`，不改模式；
+  回退 = 删对应 activity_params。
+- **社交/办公长列表（已改）**：QQ `QZoneShellActivity` / `QzoneFriendFeedProActivity` /
+  `QQGalleryActivity`、飞书 `ChatWindowActivity` / `MainActivity`、千牛 `ChatActivity` 加
+  `smoothing .5 / headroom .95`；保留 default/boost 的响应性，不用 reduce 硬压互动页。
+  回退 = 删对应 activity_params。
+- [ ] **第二批上机验收**：① B 站交互页 `mode=default`、视频页仍 `playback`；
+  ② 交互页 `playback_fps` 事件率仍低于对应视频页，滚动长尾不上升；
+  ③ 网易云/DeepSeek/Pixez 的 `reduce` 段 avg W 下降且触摸/滚动无 `up_wait` 长串；
+  ④ 高德/Edge 导航/浏览器页面无首帧或重载退化；⑤ 所有命中段 `batt_power_w` 同比不升。
+
+**同输入离线调频重放**（`mode_fit_compare.json`，生产 `on_load_update`，理想比例 sink；
+不含触摸/PF/thermal/写频回读，不能当整机功耗）：
+
+- B 站 7 个交互页默认档，206,709 tick：p50 `1228.8→902.4MHz`、p95 `2323.2→1920MHz`，
+  全体平均 `1348.7→968.0MHz`（little `1370→665`、big `1323→1096`、prime `1376→1199`）。
+- 网易云 `PlayerActivity` 降 reduce，129,227 tick：p50 `1286.4→940.8MHz`、
+  p95 `1670.4→1228.8MHz`，平均 `1205.4→811.7MHz`。
+- DeepSeek `MainActivity` 降 reduce，42,226 tick：p95 `1920→998.4MHz`，
+  平均 `1144.4→795.8MHz`；p50 从 `864→940.8MHz`（reduce 初始 0.20 需爬坡），
+  这是响应恢复段，不应只看 p50。
+- Pixez `MainActivity` 降 reduce，24,485 tick：p95 `1670.4→998.4MHz`，
+  平均 `1014.6→776.9MHz`。
+
 ### 待办（性能与探针）
 
 - [ ] **网易云 USB 独占切换卡音：同机时间对齐取证**：30216 / SM8550 PHB110 的 activity 拟合在 1117 包见 PlayerActivity n=69,138、P_avg=2.84W，在 1119 包 n=7,130、P_avg=3.28W；40000 有 rhine.music.database（454 个 main 记录，多为 default），但对应日志没有可归因到 USB 独占、切 APP/系统动画或音频 underrun 的事件，不能据包名套用 playback。现有活动/功耗聚合不说明切换时延。复现时同步记录 USB 独占状态、前后台包/activity 与 mode/PID、切换/动画时间、音频 underrun/xrun、帧间隔、CPU/GPU 负载与频率、PSI 和 batt_power_w；用同一设备会话定位音频卡顿对应的调度动作后再最小修正。
@@ -63,13 +161,6 @@
       ① 整机能耗 → 不可达；② **daemon 自耗减半 → 可达**（基线 52.82~134.78 ms CPU/s，
       zumapro 13.48% 单核最差，playback 段 144.79 ms/s 是 default 段 2.2 倍），需改 `src/` 采样链路；
       ③ 规则覆盖段的 CPU 动态减半 → 方向可达，整机折算仅 -0.3%~-3.5%。**请用户指定口径**。
-- [ ] **`com.android.incallui` 息屏通话的归属**：PHB110 上 6.566 Wh（27.7%）居首，但 58.5% 的 snap 行
-      `screen_on=0` → activity 采不到（末列 `-`），现有 `.InCallActivity` 的 `activity_params` 不生效。
-      属 SceneMode（息屏轴）地盘。待确认：息屏判定与 `scene_mode_delay_secs=3000` 的关系，
-      是否给该包加息屏侧覆盖。
-- [ ] **`com.tencent.mobileqq/.activity.SplashActivity` 的 boost 是否回收**：该键实测覆盖整个 QQ 会话
-      （40262 tick ≈ 长驻，非启动页），PHB110 上 5.372 Wh（22.7%）。但 boost 段 2.39 W（8283 样本）
-      < default 段 2.95 W（1817 样本），样本量差 4.6 倍且负载相位不同，**无法判定回收是否省电**。
 - [ ] **内核 sched 迁移旋钮按设备核验**：30216 / SM8550 的 `devimpbin/1121-001327/x_1120-032533/daemon.log:14-15` 明确报告 `/proc/sys/kernel/sched_nr_migrate` 与 `/proc/sys/kernel/sched_migration_cost_ns` 不存在，因此配置的 `migration_cost_ns: 400000` 对该内核未生效；40000 / SM8475 包没有同类告警，但不能据此认定节点存在或旋钮生效。旧 A02-14 五机也曾报告同节点缺失；`fas_manager.rs` 已逐分支告警。下次按设备/内核版本采集 `/proc/sys/kernel/` 与 `/sys/kernel/debug/sched/` 的实际节点，并对照 `module/config/normal/fas/{sgame,dfm}.yaml`、`tuned.rs` 写入和恢复路径；只适配确实存在的接口，不猜节点名。
 - [ ] **i18n 文案与行为不符（顺手可改）**：`governor-residue-cleanup` 写「已恢复 schedutil」，实际恢复目标是
       `common::cpu_governor_for_policy(pid)`（walt / uag / sched_pixel…）。只改文案，不动行为。
@@ -188,8 +279,6 @@
 - [ ] **@S 全量快照主线程长尾（修复已落地，待设备验收）**：九包 daemon 的 build >50ms 告警 54,706 条、>100ms 4,546 条、最大 7.8008s（1116-003204；每包14–16,219条，仅为阈值日志计数）。devimpbin/1116-003204 的 @S build 2.5350s/4.0228s/7.8008s/3.4191s 是旧包诊断长尾，早于当前快照并行采样与分片优化，不能代表修后设备表现。main tick 仅在决策签名变化或 2s 心跳时落行（src/logger.rs:843,1649-1716），与 build 时间重叠或相邻行间隔都不能作为 scheduler tick 周期或卡顿因果证据。源码确认 build_aff_snapshot 在线程内同步执行（src/chiri/mod.rs:3132-3178），D1 仅异步 render/write（DIAG_WORKER_ENABLED=false，src/chiri/mod.rs:1170）；每16个候选 yield 一次也是该同步路径上的额外调度点（src/chiri/diag_slice.rs）。已改为每256个候选 yield；513候选的让出次数由32降为2，候选、线程/帧语义、1s刷新频率及日志字段均不删减。另将 /proc/<tid>/stat 读取改为复用4线程池、每批16个TID并行采样，按输入顺序串行应用差分；刷新补采也使用同一批次读取，逐TID读取一次，保留所有候选和anchor。selfcost 的 tid_stat 现以批次统计非重叠wall/caller CPU，worker CPU另列，schema升级至 selfcost-build/2。离线实现与回归不等于真机收益。selfcost Residual 含循环外、锁、差分及让出等未拆分成本，不能单独归因；设备验收需确认候选/字段数与采样频率不变；直接测 scheduler 事件入队到处理的墙钟延迟，并与 @S build wall/caller CPU/worker CPU 对齐，不能用 main tick 行间隔代替。待目标设备单版本高负载与低负载日志验收：完整快照样本/字段数不减，@S build 成本与 scheduler 事件入队到处理延迟分别报告 p95/max；记录 worker_cpu、daemon CPU 和 batt_power_w，确认低负载下没有新增的持续采样开销或功耗上扬，并核对高负载收益。不得用降采样或20ms截断换取表面改善，不做并行/交错A/B。
 - [ ] **@S 冷进程名称延迟解析设备验收**：SM8150 旧包同一 68s 窗口 `snapshot_procs` wall 863.5ms，其中名称读取与源码路径共同指向冷 `/proc/<pid>/cmdline`/`comm` 是长尾候选；该包不是修复后版本且无 UI 帧时间轴。目标设备记录 `@S` build p95/max 与 scheduler 事件入队→处理延迟，并核对完整 TGID 行数/util 基线、名称语义/字段及采样频率不变；主机回归只证明全量快照和选中 PID 解析，不证明真机延迟或交互改善。
 - [ ] **王者国际服微掉帧：对齐 FAS 帧反馈与逐帧证据**：1107 曾有 sgame 帧源静默（FAS 58 次、FPS Monitor 123 次）；30216 的 `devimpbin/1121-001327/x_devimp_1120-032533/main_com.levelinfinite.sgameGlobal_1120-013050.log:6-45` 为 `mode=default`，相邻 `devimpbin/1121-001327/x_1120-032533/daemon.log:2370` 记 PID 10159 在 01:30:49 `default -> fas`，main 从 01:30:50 起，模式/PID 对齐未证。九包中 30216 的 `status.csv` 有 FPS 每秒样本：1112-020657 n=13,321（p10/p50 121.38/123.25）、1113-165328 n=5,050（67.91/123.08）、1117-215156 n=14,872（119.16/123.60）、1119-230718 n=7,111（121.06/124.26）；这些是约 1s 聚合样本，不是逐帧间隔，不能据低分位判定微掉帧。1119 SM8550 会话 daemon.log:2083-2119 有 native 120→60、约3秒后60→120并同秒再 native降档；原因与 native直降没有upgrade cooldown、低perf升档确认后可回摆相符。src/scheduler/fas/gear_state.rs 已让 native 与普通降档共用同档指数退避，首次冷却按配置90帧×2并按目标FPS缩放，重复同档降档递增；显著超帧快速升档仍不受冷却阻挡。controller 回归覆盖首次/重复native降档、冷却期低perf hold、真实超帧快速升档及冷却后再升档。该修复针对源码可证的回摆机制，不等于证明用户感知微卡顿全部由它造成；设备验收需确认档位不再约3秒反复翻转、真实高刷输出可快速升档且逐帧长尾改善，并与CPU/GPU负载、thermal及batt_power_w对齐；未有上述证据前不得宣称主观体验/功耗已验证。40000 小米包 devimpbin/1116-003204 的国服 sgame 有 36,926 个 FAS snap 但 FPS 全空；daemon 日志计数有帧源静默 160、反馈静默 498、恢复 25、uprobe 挂载 236、PID 切换失败 6、持续开环 21（包级文本计数，不等于掉帧数）。国际服唯一性能不足候选在 devimpbin/1119-230718/activity-fit.txt:333（n=6,092、big over=2.5、util=.63、f/max=.81、P_avg=4.20W），未与掉帧时间关联，不足以增加频率下限/最高频锁或新特调。单会话默认档固定输入回放 25,355 tick（screen_on 全未知）：rate=4/jump=0.55 模拟 up_wait 5,194（记录 5,345）；仅 rate 改 3 后 up_wait 3,851（20.5%→15.2%）、up +9.6%，该会话理想频率 sink P95/P99 不变。五批 rate3 合计 up_wait 占比 27.17%→21.02%，一批 P95 +57.6MHz。输入 util 固定、无频率反馈/FPS/功耗，不代表实机效果；SM8550 default 已改 rate=3，待同版本同场景核验逐帧间隔与 `batt_power_w`；jump 0.45/0.35 未见目标会话收益，维持 0.55。开环仍执行负载调频（`load_only = !locked && self.uses_load_control()`），不能称为频率冻结。下轮按 PID/generation/时间戳对齐 raw_foreground_package、snapshot package/PID/generation/starttime、窗口可见性、FAS enabled/ready、cooldown/halted、fallback 激活结果、probe attach/首帧及真实帧间隔，再核对 CPU/GPU 负载和档位；先判定静默属于无帧、进程/Surface 映射或探针事件路径，这部分帧源/身份问题独立于本次已修复的 native 档位回摆；仅在确认探针或状态链路有缺陷后再修闭环，不删身份 guard、不改阈值/gear，也不凭现有包改 `perf_lock`。
-- [ ] **bili 两条 activity 规则裁决**：`rules.yaml` 给 `tv.danmaku.bili/.MainActivityV2`、`/BiliMainSearchActivity` 配了 `default`，但 bili 是特调白名单包（无 `activity-first`）⇒ 两条规则**写而不生效**，1107 实测这两个 activity 共 63,587 tick 全走 `playback`。要么给 bili 也加 `activity-first`（搜索页/详情页回 default，有触摸升频），要么删掉这两条规则（承认整包 playback）。**不要只改优先级顺序**——那会一次性改掉所有白名单包的行为。判据 = 这两个 activity 的触摸密度与 fps 长尾，对照 1107 的 `playback` 段。
-
 - [ ] **普通交互卡顿与 QQ Activity 模式抖动：同机对齐取证**：40000 / SM8550 会话 devimpbin/1116-003204/x_1114-010906/daemon.log:353-518 在约 222s 内记录 17 次 QQ default/boost 来回，切换伴随 CLG 按 perf_init 重建（default P=0.35、boost P=0.60；如 :359-376）。当前 module/rules.yaml:23-27 给 QQ 两个 Activity 配了 boost，但设备二进制实际嵌入规则、采样时点与前台 Activity 尚未对齐。app_detect.rs:1043-1117 的模式由当轮采到的 Activity 判定；logger.rs:855-857,931-946,1055-1075 的 Activity 列只是最近一次采样值，ModeChange 事件不携带触发 Activity，不能用事件行显示值证明规则误判。九包普通场景没有逐帧长尾或 UI 动作时间轴，故不能认定这 17 次切换造成卡顿，也不盲加 Activity 滞回或改升频参数。下一次单版本同机记录：二进制/内嵌规则版本、前台包/PID/starttime/generation、模式判定所用 Activity 及采样时间、ModeChange 入队到处理时间、CLG worker stop 发出/各 worker join 完成/新 worker 初始化/实际频率变化的时间，以及切换/启动/返回/滚动动画时间、FrameTimeline 或逐帧间隔、CPU/GPU/PSI/thermal。CLG worker stop 路径现已先置 stop 并向各有界通道非阻塞发送空唤醒包；worker 收包后在处理负载前检查 stop，再退出并 restore，scheduler 仍同步 join。主机回归覆盖阻塞接收被唤醒、接收返回后检查 stop、队列满时由已有消息唤醒，以及 stop 先于接收调用的竞态；未构造真实 sysfs Worker，不代表设备上的退出/restore耗时。下次同机记录 stop 发出、各 worker join 完成（含 restore）及新 worker 初始化/实际频率变化的时间，量出完整墙钟；不能把旧的 recv_timeout 上限当作实际卡顿时长，也不能把唤醒修复当作设备卡顿已消除。先确定 QQ 模式反复切换是合法页面变化、样本时序错位还是配置版本不一致，再判断是否存在无效重建或可证的切换阻塞。采集不新增生产高频采样，不做 A/B。
 
 ### 终末地性能优先档 `[perf_lock]`（2026-11-07 落地，待真机复核）

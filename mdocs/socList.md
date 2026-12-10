@@ -63,9 +63,97 @@
 | sm8250   | Snapdragon 865      | 就绪     | 116,128     | - [x]      | - [ ]  | -                                     |
 | sm8350   | Snapdragon 888      | 就绪     | -           | - [x]      | - [ ]  | -                                     |
 | sm8475   | Snapdragon 8+ Gen 1 | 测试     | -           | - [ ]      | - [ ]  | -                                     |
-| sm8550   | Snapdragon 8 Gen 2  | 适配     | 368,633,805 | - [x]      | - [ ]  | PHB110 / PGEM10 / 2210132C / MEIZU 20 |
+| sm8550   | Snapdragon 8 Gen 2  | 适配     | 382,802,334 | - [x]      | - [ ]  | PHB110 / PGEM10 / 2210132C / MEIZU 20 |
 | sm8650   | Snapdragon 8 Gen 3  | 测试     | 47,820,937  | - [x]      | - [ ]  | PJX110                                |
 | sm8750   | Snapdragon 8 Elite  | 测试     | 16,665,188  | - [x]      | - [ ]  | 2410DPN6CC                            |
+
+### sm8550 2026-12-10 四包复核（PHB110 / 50302）
+
+输入为 `devimpbin/logd_1127-031151.tar`、`logd_1129-001701.tar`、`logd_1202-203758.tar`、
+`logd_1210-164835.tar`；四包同为 Android 16 / kernel 5.15.197 / `ChiRiScene #5 (50302)`。
+累计新增 main 日志行 **14,168,529**（3,676,168 + 1,788,074 + 4,039,110 + 4,665,177），
+放电样本等效能量 **445.5 Wh**。探针输出保留在 `devimpbin/_analysis/<tag>/`，
+`hotspots.txt` 按 package/mode/cluster 汇总 tick 决策，`activity.txt` 按 Activity 汇总。
+
+这不是跨机型绝对值对照；四包同设备同版本，可用于场景排序。
+
+| 场景 | 四包实测 | 主要位置 | 结论 |
+| --- | --- | --- | --- |
+| 王者 `fas` | 6.28–6.55 W，GPU 49–56%，占包能量 6–21% | FAS `initial_target_gear` / `evaluate_gear` | 43 次接管记录全部以 185fps 起步；60↔120 配对 182 次，属无帧证据跳档 |
+| QQ `boost/default` | boost 3.19–3.69 W，default 2.76–3.72 W，合计占能量 20–33% | `determine_mode` / CLG boost `on_load_update` | 1210 包 boost 段 31.7 Wh；`big util<0.2` 有 72,648 tick，属空转地板 |
+| B 站 `playback` | 3.01–3.18 W，GPU 10–12%，占能量 18–25% | tuned `playback` / CLG | CPU 动态仅 0.85 W，显示与外围占多数；压频收益有限，不作为首要目标 |
+| 通话 `incallui` | 亮屏 3.3–4.0 W；1210 息屏仅 0.69 W | `SceneMode` / `.OplusInCallActivity` | 整机高功率主要在亮屏/外围；息屏调度可动约 0.2–0.3 W |
+| 网易云 `default` | 2.74–3.31 W，GPU 19–32% | CLG default | 与 B 站同量级，稳态播放不是调度异常 |
+| 蓝牙 `default` | 1.76–4.72 W，1129 有 57.6% 样本息屏 | `SceneMode` | 长息屏窗口被 3000s 门槛挡住；属门槛问题而非频率选择 |
+
+**卡顿/高功耗定位**
+
+1. **FAS 接管起点**：四包 43 次 `设置游戏` 记录（含国际服；含配置重载重放）全部 `目标=185fps`，候选档
+   `[60,120,144,165,185]`。实际帧窗口反复落 60/120；185→165→144→120→60 的连降发生在接管后
+   数秒到数十秒，期间 `降档加速` 把 P 临时抬到 0.9。对应函数
+   `FasController::reset_frame_feedback`、`policy_mgmt::load_policies/set_game_profile`。
+2. **60↔120 回摆**：`档位切换 60 -> 120` / `120 -> 60` 的配对计数为 1127 `1/2`、
+   1129 `75/75`、1202 `36/35`、1210 `70/68`。四包 `gear_switch` 429 次、`native_detect`
+   175 次、`downgrade_boost` 622 次、`frame_silent` 659 次。根因是
+   `gear_state.rs::evaluate_gear` 的两条低 perf 升档只要求 `avg_fps >= 当前档-5/-2`，
+   可在实际 60fps 时直接升到 120。
+3. **boost 空转**：QQ 1210 的 `big` tick 在 util<0.1 有 44,172 个、0.1–0.2 有 28,476 个；
+   旧 `perf_floor=0.40 / headroom=1.25 / down_rate=5` 使轻载仍写高档且 5 tick 才确认下降。
+   对应 `cpu_load_governor.rs::on_load_update` 的 floor/headroom/rate 与
+   `config.rs::CpuLoadGovernorConfig`。
+4. **Activity boost 长驻**：1210 `com.tencent.mobileqq/.activity.SplashActivity` 为
+   261,931 tick / 29.85 Wh；`SplashActivity` 规则覆盖整段 QQ 会话。对应
+   `app_detect.rs::determine_mode` 与 `rules.yaml` 的 activity boost 键。
+5. **息屏门槛**：1210 的 328 个亮→灭窗口中，中位 70s、p75 206s；旧 3000s 仅覆盖 2.1%。
+   对应 `chiri/mod.rs` 的 `scene_mode_delay_secs` 计时与 `scenemode.yaml` 取点。
+6. **放置/迁移不是本批头号因子**：`overload_hold` 主要集中在 QQ（2,942）与 sgame（1,002），
+   但没有与掉帧时间对齐的逐帧证据，本轮不据此改 EEM/三道时间闸。
+
+**已落地**：FAS 起始档改为最小 ≥60Hz 候选（`initial_target_gear`）；低 perf 升档只允许跨
+一个中间档（`modest_gap<=30`）；SM8550 boost 改为 `.65/.30` 门槛、floor `.25`、headroom
+`1.10`、down_rate `2`；`activity_boost_ttl_secs=30`；`scene_mode_delay_secs=120`；
+补 `.OplusInCallActivity` 参数。全部路径无天花板（R2 不变），FAS 仍可到硬件最高频。
+
+**boost 离线重放**：对 1210 包 QQ 的 844,786 个 boost tick 采用生产
+`CpuLoadGovernor::on_load_update` 同源决策、理想比例 sink（不含帧反馈/PF/thermal/写频回读），
+旧配置 → 新配置：p50 `1593.6→1228.8MHz`、p95 `2803.2→2476.8MHz`、p99
+`3187.2→2956.8MHz`；little/big/prime 平均 `1284/2013/1998→1151/1652/1500MHz`，
+`down` 86,312→157,053、`down_wait` 323,935→142,691。该结果是**频率工作点下移的模型证据**，
+不能折算为整机节电 Wh；上机仍需 `batt_power_w` 与帧长尾同轴观察。
+
+### sm8550 第二批 Activity 拟合（2026-12-10）
+
+全 Activity 证据：`devimpbin/_analysis/1210-164835/full_activity.txt`、
+`scene_fit.txt`。B 站按 big 簇 `playback_fps` 事件率分层：视频页 `10.4%~12.2%`，
+交互页 `1.4%~8.1%`，因此不再把所有 B 站页面锁进 playback。
+
+| 场景 | 证据 | 调整 |
+| --- | --- | --- |
+| B 站浏览/空间/Web | `MainActivityV2` 8.1%、`UserPortrait` 6.3%、`General` 3.8%、`Compose` 4.8%、`MWeb` 1.4%；视频页 10.4%~12.2% | whitelist 增加 `activity-first`；新增 6 个交互页 default + `.45/.95`；59,588 big tick |
+| 网易云播放器 | 1210 `PlayerActivity` 129,227 tick，big util .51 / under 3.78 / f .51；四包 package 23.43Wh | activity 改 `reduce`；`.45/.95/.06/120ms` |
+| DeepSeek/Pixez | big util .41/.43，under 3.54/3.77 | activity 改 `reduce` |
+| 网易云 Icon/Outlook/aimemory/Moondrop/Haven/PhotoView | under 3.23~3.66，低 f/max | activity 改 `reduce` |
+| 桌面 Launcher | 267,184 tick，big util .32 / under 3.28 / f .33 | activity 改 `reduce`，触摸兜底 |
+| 高德导航 | 1202 `com.autonavi.map.activity.SplashActivity` 22,912 big tick，util .58/f .57 | default，`.45/.95/.06` |
+| Edge 浏览 | Ruby Main 38,191 tick；ChromeTabbed 3,978 tick | `.45/.95`，不改模式 |
+| QQ 空间/图库 | QZone/FeedPro/Gallery 长列表 | `.5/.95`，保留 default/boost |
+| 飞书/千牛聊天 | `ChatWindowActivity`、`ChatActivity` 长停留 | `.5/.95`，保留原模式 |
+
+本轮不降低任何模式的 `perf_ceil`，交互页触摸后仍可到硬件最高频。第二批的收益仍属
+**频率/模式选择模型**，必须用下一包同 Activity 的 `batt_power_w`、触摸后 `up_wait`、
+帧长尾和视频页 `playback_fps` 比例复核。
+
+同输入重放（生产 `on_load_update`、理想比例 sink，不代表整机功耗）：
+
+| 场景 | tick | p50 记录→重放 | p95 记录→重放 | 全体平均频率 |
+| --- | ---: | --- | --- | --- |
+| B 站 7 交互页 default | 206,709 | 1228.8→902.4 MHz | 2323.2→1920.0 MHz | 1348.7→968.0 MHz |
+| 网易云 Player reduce | 129,227 | 1286.4→940.8 MHz | 1670.4→1228.8 MHz | 1205.4→811.7 MHz |
+| DeepSeek reduce | 42,226 | 864.0→940.8 MHz | 1920.0→998.4 MHz | 1144.4→795.8 MHz |
+| Pixez reduce | 24,485 | 844.8→729.6 MHz | 1670.4→998.4 MHz | 1014.6→776.9 MHz |
+
+DeepSeek 的 p50 反向上升来自 `reduce` 的 `perf_init=0.20` 爬坡段，p95/平均和簇均值仍下降；
+上机需把「首次进入后的 1~2 秒恢复段」与稳态段分开看。
 
 ## 三星 Exynos（Samsung）
 
