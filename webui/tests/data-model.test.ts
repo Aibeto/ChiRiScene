@@ -1,5 +1,8 @@
 // data-model.test.ts: [whitelists] [rules] [module-prop] [mode] [apps]
 import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { load as loadYaml } from 'js-yaml'
 import { parseFasWhitelist, parseSpecialTuned, specialModeSet } from '@/data/whitelists'
 import { buildRuleGroups, filterRuleGroups, parseRules, splitRuleKey } from '@/data/rules'
 import { parseModuleProp } from '@/data/module-info'
@@ -142,23 +145,28 @@ describe('规则分组（精确到 activity）', () => {
   })
 
   it('内置应用名表覆盖当前全部规则包', () => {
-    const pkgs = [
-      'com.YoStarJP.Arknights',
-      'com.hypergryph.arknights',
-      'com.hypergryph.endfield',
-      'com.levelinfinite.sgameGlobal',
-      'com.salt.music',
-      'com.taobao.qianniu',
-      'com.taobao.taobao',
-      'com.tencent.lolm',
-      'com.tencent.mobileqq',
-      'com.tencent.tmgp.dfm',
-      'com.tencent.tmgp.sgame',
-      'com.tencent.tmgp.speedmobile',
-      'com.xingin.xhs',
-      'tv.danmaku.bili'
-    ]
-    for (const pkg of pkgs) expect(APP_LABELS[pkg]).toBeTruthy()
+    const repo = join(process.cwd(), '..')
+    const rules = loadYaml(readFileSync(join(repo, 'module/rules.yaml'), 'utf8')) as {
+      app_modes?: Record<string, string>
+    }
+    const configDir = join(repo, 'src/chiri')
+    const special = readFileSync(join(configDir, 'special_tuned.yaml'), 'utf8')
+    const fas = loadYaml(
+      readFileSync(join(repo, 'module/config/normal/fas.yaml'), 'utf8')
+    ) as { fas?: { apps?: Record<string, string> } }
+    const shown = new Set<string>()
+    for (const key of Object.keys(rules.app_modes ?? {})) {
+      shown.add(key.split('/', 1)[0])
+    }
+    for (const line of special.split('\n')) {
+      const raw = line.trim()
+      if (!raw || raw.startsWith('#') || raw.startsWith('re:')) continue
+      const pkg = raw.split(':', 1)[0].trim()
+      if (pkg) shown.add(pkg)
+    }
+    for (const pkg of Object.keys(fas.fas?.apps ?? {})) shown.add(pkg)
+    const missing = [...shown].filter(pkg => !APP_LABELS[pkg])
+    expect(missing).toEqual([])
   })
 
   it('搜索支持应用名（label），且不影响包名/activity 原有命中', () => {

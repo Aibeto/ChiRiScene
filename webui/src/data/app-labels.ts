@@ -18,6 +18,20 @@ export const APP_LABELS: Readonly<Record<string, string>> = {
   'com.tencent.tmgp.speedmobile': 'QQ飞车',
   'com.xingin.xhs': '小红书',
   'tv.danmaku.bili': '哔哩哔哩',
+  'com.android.launcher': '系统桌面',
+  'com.baiyang.eet': 'EET 能效测试',
+  'com.coolapk.market': '酷安',
+  'com.deepseek.chat': 'DeepSeek',
+  'com.dragon.read': '番茄免费小说',
+  'com.example.pilinara': 'PiliNara',
+  'com.microsoft.office.outlook': 'Outlook',
+  'com.moondroplab.moondrop.moondrop_app': 'MOONDROP',
+  'com.netease.cloudmusic': '网易云音乐',
+  'com.oplus.aimemory': '小布记忆',
+  'com.perol.pixez': 'PixEz',
+  'com.tencent.mm': '微信',
+  'com.tencent.qqlive': '腾讯视频',
+  'sh.haven.app': 'Haven',
   // ignored_apps 里的系统包：规则列表通常不会为它成组，留一条便于排查
   'com.android.systemui': '系统界面'
 }
