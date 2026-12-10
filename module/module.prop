@@ -1,7 +1,7 @@
 id=chiri
 name=ChiRiScene
-version=#5 StarLight 循星指引
-versionCode= 50302
+version=#6 StarSea 浮游星海
+versionCode= 60000
 author=Aibeto
-description=ChiRi Schedule 千漓调度 Canary
-updateJson=https://raw.githubusercontent.com/Aibeto/ChiRiScene/updatepush/update.json
+description=ChiRi Schedule 千漓调度
+# updateJson=https://raw.githubusercontent.com/Aibeto/ChiRiScene/updatepush/update.json
