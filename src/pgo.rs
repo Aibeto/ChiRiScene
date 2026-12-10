@@ -576,10 +576,13 @@ mod tests {
     /// 体积上限：新→旧累计超限，跨线的那份及更旧的都不保留
     #[test]
     fn prune_keep_caps_total_bytes() {
-        let each = 2 * 1024 * 1024u64;
-        let count = 20usize;
+        // 单份 3 MiB：64 MiB 预算可容纳 21 份，先于 24 份的计数上限触发。
+        let each = 3 * 1024 * 1024u64;
+        let bytes_limit = (MAX_FILES_BYTES / each) as usize;
+        let count = bytes_limit + 2;
         let keep = prune_keep(&vec![each; count]);
-        let expected = (MAX_FILES_BYTES / each) as usize;
+        let expected = bytes_limit.min(MAX_FILES);
+        assert!(expected < MAX_FILES);
         assert_eq!(keep.iter().filter(|k| **k).count(), expected);
         assert!(keep[expected - 1]);
         assert!(!keep[expected]);

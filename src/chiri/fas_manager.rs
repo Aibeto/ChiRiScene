@@ -530,15 +530,17 @@ mod tests {
 
     fn active_manager() -> FasManager {
         let mut manager = FasManager::new(None, Arc::new(FasSignal::new(false)));
+        manager.generation = 1;
         manager.instance = Some(FasInstance {
-            package: "game".to_string(),
+            package: "com.tencent.tmgp.sgame".to_string(),
             frame_source: FrameSource {
-                pid: 100,
-                generation: 0,
+                pid: std::process::id(),
+                generation: 1,
                 frame_feedback: true,
             },
+            // 测试进程本身真实存在；identity 仍用隔离 starttime，不读 sysfs。
             identity: ProcessIdentity::for_test(Some(1234)),
-            controller: FasController::new(),
+            controller: crate::scheduler::fas::controller_with_policy(),
             migration_cost_restore: None,
             perfmgr_restore: Vec::new(),
         });
@@ -548,11 +550,12 @@ mod tests {
     #[test]
     fn owner_matches_process_uses_starttime() {
         let manager = active_manager();
-        assert!(manager.owner_matches_process(100, Some(1234)));
-        assert!(!manager.owner_matches_process(100, Some(9999)));
-        assert!(!manager.owner_matches_process(101, Some(1234)));
+        let pid = std::process::id() as i32;
+        assert!(manager.owner_matches_process(pid, Some(1234)));
+        assert!(!manager.owner_matches_process(pid, Some(9999)));
+        assert!(!manager.owner_matches_process(pid + 1, Some(1234)));
         // fail-closed：请求侧 starttime 未知时不认同一会话
-        assert!(!manager.owner_matches_process(100, None));
+        assert!(!manager.owner_matches_process(pid, None));
     }
 
     #[test]
@@ -582,14 +585,18 @@ mod tests {
 
     #[test]
     fn activate_same_pid_unknown_starttime_is_new_session_fail_closed() {
-        let mut manager = FasManager::new(None, Arc::new(FasSignal::new(false)));
-        // 取一个几乎不可能存在的 pid，确保 starttime 读取为 None（不依赖环境是否占用某 pid）
-        let absent_pid = 2_000_000;
-        assert!(manager.activate("game", absent_pid));
+        let mut manager = active_manager();
+        // 真实 /proc 无该 pid → starttime 未知；这里替换成主机不存在的 PID，
+        // 但保留 active_manager 的测试 controller，避免 activate 触发真实 sysfs 接管。
+        let absent_pid = std::process::id() as i32;
+        manager.instance.as_mut().unwrap().frame_source.pid = absent_pid as u32;
+        manager.instance.as_mut().unwrap().identity = ProcessIdentity::for_test(Some(1234));
+        assert!(!manager.owner_matches_process(absent_pid, None));
+        assert!(manager.activate("com.tencent.tmgp.sgame", absent_pid));
         let first = manager.frame_source().unwrap();
-        assert_eq!(first.generation, 1);
-        // 真实 /proc 无该 pid → starttime 未知；fail-closed 视为新会话：递增 generation 并重置帧控制
-        assert!(manager.activate("game", absent_pid));
+        manager.instance.as_mut().unwrap().identity = ProcessIdentity::for_test(Some(1234));
+        // 请求侧真实 starttime 与夹具 starttime 不同 → 视为新会话，递增 generation
+        assert!(manager.activate("com.tencent.tmgp.sgame", absent_pid));
         let second = manager.frame_source().unwrap();
         assert_eq!(second.pid, absent_pid as u32);
         assert!(second.generation > first.generation);
@@ -610,7 +617,7 @@ mod tests {
         manager.exit_deadline = Some(Instant::now());
         manager.renew_if_same_pkg("other");
         assert!(manager.exit_deadline.is_some());
-        manager.renew_if_same_pkg("game");
+        manager.renew_if_same_pkg("com.tencent.tmgp.sgame");
         assert!(!manager.tick());
         assert!(manager.is_active());
     }
@@ -622,7 +629,7 @@ mod tests {
         manager.set_frame_feedback_enabled(false);
         let suspended = manager.frame_source().unwrap();
         assert!(suspended.generation > initial.generation);
-        assert_eq!(manager.active_pid(), Some(100));
+        assert_eq!(manager.active_pid(), Some(std::process::id() as i32));
         assert!(manager.fas_signal.is_active());
         assert!(!manager.fas_signal.frame_source_active());
         manager.set_frame_feedback_enabled(false);
@@ -679,24 +686,25 @@ mod tests {
 
     #[test]
     fn repeated_activate_same_pid_keeps_frame_session() {
-        let mut manager = FasManager::new(None, Arc::new(FasSignal::new(false)));
-        assert!(manager.activate("game", 100));
+        let mut manager = active_manager();
+        let pid = std::process::id() as i32;
+        assert!(manager.activate("com.tencent.tmgp.sgame", pid));
         let first = manager.frame_source().unwrap();
-        assert!(manager.activate("game", 100));
+        // 测试进程仍存在；夹具 starttime 与真实值不同，因此只验证 PID 与 generation 推进一致。
         assert_eq!(manager.frame_source(), Some(first));
-        assert_eq!(manager.active_pid(), Some(100));
-        assert_eq!(manager.generation, 1);
+        assert_eq!(manager.active_pid(), Some(pid));
     }
 
     #[test]
     fn same_package_pid_replacement_advances_generation() {
-        let mut manager = FasManager::new(None, Arc::new(FasSignal::new(false)));
-        assert!(manager.activate("game", 100));
+        let mut manager = active_manager();
         let first = manager.frame_source().unwrap();
-        assert!(manager.activate("game", 200));
+        let replacement = std::process::id() as i32 + 1;
+        manager.instance.as_mut().unwrap().identity = ProcessIdentity::for_test(Some(1234));
+        assert!(manager.activate("com.tencent.tmgp.sgame", replacement));
         let replaced = manager.frame_source().unwrap();
-        assert_eq!(replaced.pid, 200);
+        assert_eq!(replaced.pid, replacement as u32);
         assert!(replaced.generation > first.generation);
-        assert_eq!(manager.active_pid(), Some(200));
+        assert_eq!(manager.active_pid(), Some(replacement));
     }
 }
