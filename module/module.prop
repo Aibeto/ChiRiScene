@@ -1,7 +1,7 @@
 id=chiri
 name=ChiRiScene
 version=#7 Camellia 山茶花
-versionCode= 70000
+versionCode= 70002
 author=Aibeto
 description=ChiRi Schedule 千漓调度
 # updateJson=https://raw.githubusercontent.com/Aibeto/ChiRiScene/updatepush/update.json
