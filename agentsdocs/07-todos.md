@@ -161,7 +161,7 @@
       ① 整机能耗 → 不可达；② **daemon 自耗减半 → 可达**（基线 52.82~134.78 ms CPU/s，
       zumapro 13.48% 单核最差，playback 段 144.79 ms/s 是 default 段 2.2 倍），需改 `src/` 采样链路；
       ③ 规则覆盖段的 CPU 动态减半 → 方向可达，整机折算仅 -0.3%~-3.5%。**请用户指定口径**。
-- [ ] **内核 sched 迁移旋钮按设备核验**：30216 / SM8550 的 `devimpbin/1121-001327/x_1120-032533/daemon.log:14-15` 明确报告 `/proc/sys/kernel/sched_nr_migrate` 与 `/proc/sys/kernel/sched_migration_cost_ns` 不存在，因此配置的 `migration_cost_ns: 400000` 对该内核未生效；40000 / SM8475 包没有同类告警，但不能据此认定节点存在或旋钮生效。旧 A02-14 五机也曾报告同节点缺失；`fas_manager.rs` 已逐分支告警。下次按设备/内核版本采集 `/proc/sys/kernel/` 与 `/sys/kernel/debug/sched/` 的实际节点，并对照 `module/config/normal/fas/{sgame,dfm}.yaml`、`tuned.rs` 写入和恢复路径；只适配确实存在的接口，不猜节点名。
+- [ ] **内核 sched 迁移旋钮按设备核验**：30216 / SM8550 的 `devimpbin/1121-001327/x_1120-032533/daemon.log:14-15` 与 2026-12-14 PHB110 日志 `devimpbin/1214-194212/x_1214-194207/daemon.log:13-15,72` 明确报告 `/proc/sys/kernel/sched_nr_migrate` 与 `/proc/sys/kernel/sched_migration_cost_ns` 不存在，因此对应旋钮在这些设备上未生效。该证据不足以从所有共用 FAS 规则中移除 `migration_cost_ns`；40000 / SM8475 包也没有同类告警，不能据此认定节点存在或旋钮生效。旧 A02-14 五机也曾报告同节点缺失；`fas_manager.rs` 已逐分支告警。下次按设备/内核版本采集 `/proc/sys/kernel/` 与 `/sys/kernel/debug/sched/` 的实际节点，并对照 `module/config/normal/fas/{sgame,dfm,silvercity}.yaml`、`tuned.rs` 写入和恢复路径；只适配确实存在的接口，不猜节点名。
 - [ ] **i18n 文案与行为不符（顺手可改）**：`governor-residue-cleanup` 写「已恢复 schedutil」，实际恢复目标是
       `common::cpu_governor_for_policy(pid)`（walt / uag / sched_pixel…）。只改文案，不动行为。
 - [ ] **EEM 同轮承诺账（已实现，待验证）**：`placement::Ledger` 让同轮后续决策看到已承诺的负载，

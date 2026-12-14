@@ -1,7 +1,8 @@
 # silvercity.yaml: [fas-rules]
 # FAS 配置：com.happyelements.silverpalace（白银之城）
-# 日志包 1214-135900：32,352 app tick，default/akmode；有足够运行样本，但
-# status.csv 没有 FPS 值，未记录游戏内可选帧率。当前候选档为 30/45/60，需同版本上机观察。
+# 日志包 1214-194212：sm8550/PHB110 上 FAS 连续运行约 4.9h，记录 964 次档位切换；
+# 反复检测到稳定 30/45fps 后又启发式回升，可能形成档位往返。该证据来自单设备，
+# 暂不据此调整所有设备共用的白银之城规则；sched_migration_cost_ns 缺失也仅确认于此设备。
 fas_rules:
   fps_gears: [30.0, 45.0, 60.0]
   fps_margin: 3.0
