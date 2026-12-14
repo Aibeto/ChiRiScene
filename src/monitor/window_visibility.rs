@@ -8,13 +8,49 @@ use std::time::{Duration, Instant};
 
 use crate::i18n::t;
 
-/// 最近一次 dumpsys 解析出的焦点 Activity 查表键（空 = 未知）
-/// 写入有两个来源：FAS 可见性探针（`query_visibility`，窗口核验时）与全局 `ActivitySampler`（屏幕亮且有有效前台时按节流采样，**不限于 FAS**，覆盖普通应用）；消费方必须把空值当作未知并回退包名级判定
-static LAST_ACTIVITY: LazyLock<Mutex<Arc<str>>> = LazyLock::new(|| Mutex::new(Arc::from("")));
+/// 最近一次 dumpsys 解析出的焦点 Activity（空 = 未知）
+/// 写入有两个来源：FAS 可见性探针与全局 `ActivitySampler`；采样时间供两路避免短时间重复启动 dumpsys
+#[derive(Default)]
+struct ActivityObservation {
+    key: Arc<str>,
+    sampled_at: Option<Instant>,
+}
+
+static LAST_ACTIVITY: LazyLock<Mutex<ActivityObservation>> =
+    LazyLock::new(|| Mutex::new(ActivityObservation::default()));
+const ACTIVITY_REUSE_MAX_AGE: Duration = Duration::from_secs(1);
 
 /// 读最近一次焦点 Activity 查表键（零分配，Arc 克隆）；未知/未采到返回空串
 pub fn last_activity_key() -> Arc<str> {
-    LAST_ACTIVITY.lock().unwrap().clone()
+    LAST_ACTIVITY.lock().unwrap().key.clone()
+}
+
+fn publish_activity(key: Arc<str>, sampled_at: Instant) {
+    let mut observation = LAST_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner());
+    if observation
+        .sampled_at
+        .map_or(true, |current| sampled_at >= current)
+    {
+        observation.key = key;
+        observation.sampled_at = Some(sampled_at);
+    }
+}
+
+fn reusable_activity_sample(
+    package: &str,
+    last_query: Option<Instant>,
+    observation: &ActivityObservation,
+    now: Instant,
+) -> Option<Instant> {
+    let (observed_package, _) = observation.key.split_once('/')?;
+    if observed_package != package {
+        return None;
+    }
+    let sampled_at = observation.sampled_at?;
+    if last_query.is_some_and(|last| sampled_at <= last) {
+        return None;
+    }
+    (now.checked_duration_since(sampled_at)? <= ACTIVITY_REUSE_MAX_AGE).then_some(sampled_at)
 }
 
 // [activity]
@@ -118,7 +154,7 @@ fn run_activity_worker(shared: Arc<(Mutex<ActivitySampleState>, Condvar)>) {
 
 fn activity_loop(shared: Arc<(Mutex<ActivitySampleState>, Condvar)>) {
     loop {
-        let observed_package = {
+        let (observed_package, last_query) = {
             let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 if state.stopped {
@@ -138,7 +174,7 @@ fn activity_loop(shared: Arc<(Mutex<ActivitySampleState>, Condvar)>) {
                     state.pending = None;
                     // 节流基准以上次查询的包为准（失败也算），否则换包后失败/空焦点会永久退化为 1s 重试并刷 warn
                     state.last_query_package = package.clone();
-                    break package;
+                    break (package, state.last_query);
                 }
                 state = match shared
                     .1
@@ -149,22 +185,31 @@ fn activity_loop(shared: Arc<(Mutex<ActivitySampleState>, Condvar)>) {
                 };
             }
         };
+        let recent = LAST_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner());
+        let reused_at =
+            reusable_activity_sample(&observed_package, last_query, &recent, Instant::now());
+        drop(recent);
+        if let Some(sampled_at) = reused_at {
+            let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+            if state.stopped {
+                return;
+            }
+            state.last_query = Some(sampled_at);
+            continue;
+        }
+
         let result = query_focus_key();
+        let sampled_at = Instant::now();
         // 先更新时间戳并放锁：失败告警与 LAST_ACTIVITY 写入都不在 ActivitySampleState 锁内做 IO
         {
             let mut state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
             if state.stopped {
                 return;
             }
-            state.last_query = Some(Instant::now());
+            state.last_query = Some(sampled_at);
         }
         match result {
-            Ok(key) => {
-                let mut slot = LAST_ACTIVITY.lock().unwrap_or_else(|e| e.into_inner());
-                if *slot != key {
-                    *slot = key;
-                }
-            }
+            Ok(key) => publish_activity(key, sampled_at),
             Err(error) => {
                 // 单次失败可自愈（同包 3s / 换包 1s 后重试），warn 便于真机排查
                 log::warn!(
@@ -483,23 +528,17 @@ fn query_visibility(
     }
     let uid = read_process_uid(request.pid)?;
     let process_start = read_process_start(request.pid)?;
-    let output = collect_snapshot(cancelled)?;
+    let snapshot = collect_snapshot(cancelled)?;
     if read_process_uid(request.pid)? != uid
         || read_process_start(request.pid)? != process_start
         || cancelled()
     {
         return Err(io::Error::other("process changed during query"));
     }
-    let snapshot = std::str::from_utf8(&output)
+    let text = std::str::from_utf8(&snapshot.output)
         .map_err(|_| io::Error::other("invalid window snapshot encoding"))?;
-    {
-        let mut slot = LAST_ACTIVITY.lock().unwrap();
-        let fresh = focused_activity_key(snapshot);
-        if *slot != fresh {
-            *slot = fresh;
-        }
-    }
-    Ok(parse_windows(snapshot, request, uid))
+    publish_activity(focused_activity_key(text), snapshot.focus_observed_at);
+    Ok(parse_windows(text, request, uid))
 }
 
 fn read_process_start(pid: u32) -> io::Result<u64> {
@@ -531,18 +570,27 @@ fn make_nonblocking(pipe: &impl std::os::fd::AsRawFd) -> io::Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn collect_snapshot(cancelled: &dyn Fn() -> bool) -> io::Result<Vec<u8>> {
+fn collect_snapshot(cancelled: &dyn Fn() -> bool) -> io::Result<WindowSnapshot> {
     // 两条 dumpsys 子命令互补（8550/PHB110, ColorOS）：`window` 有 mCurrentFocus/mFocusedApp 但没有 mObscured/mViewVisibility，`window windows` 反之
     // 故两段都取、用分隔标记拼接后按段解析；只用其中一段会让焦点判定恒不可达，或让遮挡字段缺失而连 VisibleUnfocused/Hidden 都拿不到
     // 预算：两次各自给 QUERY_TIMEOUT(800ms)（最坏 1600ms），不共享一份，否则第一段吃掉大部分预算后第二段只剩零头，整次查询失败 → Unknown → Grace；输出上限单段 ≤512KB
     let focus_segment = collect_one(&["-t", "1", "window"], cancelled)?;
+    let focus_observed_at = Instant::now();
     let visibility_segment = collect_one(&["-t", "1", "window", "windows"], cancelled)?;
     // 不共享 deadline：每段在 collect_one 内各自起算 QUERY_TIMEOUT
     let mut merged = Vec::with_capacity(focus_segment.len() + visibility_segment.len() + 32);
     merged.extend_from_slice(&focus_segment);
     merged.extend_from_slice(SEGMENT_MARKER);
     merged.extend_from_slice(&visibility_segment);
-    Ok(merged)
+    Ok(WindowSnapshot {
+        output: merged,
+        focus_observed_at,
+    })
+}
+
+struct WindowSnapshot {
+    output: Vec<u8>,
+    focus_observed_at: Instant,
 }
 
 /// 两段 dumpsys 输出之间的分隔标记：以 dumpsys 不可能产出的行形式出现，便于 `parse_windows` 按段取字段而不会把两段混读
@@ -604,7 +652,7 @@ fn collect_one(args: &[&str], cancelled: &dyn Fn() -> bool) -> io::Result<Vec<u8
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn collect_snapshot(_cancelled: &dyn Fn() -> bool) -> io::Result<Vec<u8>> {
+fn collect_snapshot(_cancelled: &dyn Fn() -> bool) -> io::Result<WindowSnapshot> {
     Err(io::Error::other(
         "window queries unsupported on this platform",
     ))
@@ -846,6 +894,53 @@ mod tests {
         format!(
             "WINDOW MANAGER WINDOWS (dumpsys window windows)\n  Window #0 Window{{abc u0 com.example.game/.Main}}:\n    mSession=Session{{def 42:10042}}\n    mOwnerUid=10042\n    mHasSurface={surface} isOnScreen={on_screen} mObscured=false\n  mCurrentFocus=Window{{abc u0 com.example.game/.Main}}\n"
         )
+    }
+
+    #[test]
+    fn activity_sampler_reuses_only_a_fresh_newer_same_package_observation() {
+        let base = Instant::now();
+        let observation = ActivityObservation {
+            key: Arc::from("com.example.game/.Main"),
+            sampled_at: Some(base + Duration::from_millis(400)),
+        };
+        assert_eq!(
+            reusable_activity_sample(
+                "com.example.game",
+                Some(base),
+                &observation,
+                base + Duration::from_millis(900)
+            ),
+            Some(base + Duration::from_millis(400))
+        );
+        assert_eq!(
+            reusable_activity_sample(
+                "com.example.game",
+                Some(base + Duration::from_millis(400)),
+                &observation,
+                base + Duration::from_millis(900)
+            ),
+            None,
+            "an observation already used as the query baseline must not be reused"
+        );
+        assert_eq!(
+            reusable_activity_sample(
+                "com.example.other",
+                Some(base),
+                &observation,
+                base + Duration::from_millis(900)
+            ),
+            None
+        );
+        assert_eq!(
+            reusable_activity_sample(
+                "com.example.game",
+                Some(base),
+                &observation,
+                base + Duration::from_millis(1_401)
+            ),
+            None,
+            "observations older than one second require a fresh query"
+        );
     }
 
     #[test]

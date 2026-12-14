@@ -10,7 +10,7 @@ fn slow_threshold_and_slices_are_exact() {
     use std::time::Duration;
     assert!(!diag_slice::slow_anchor(Duration::from_millis(200)));
     assert!(diag_slice::slow_anchor(Duration::from_nanos(200_000_001)));
-    for n in 1..100 { assert_eq!(diag_slice::slice_due(n), n % 16 == 0); }
+    for n in 1..600 { assert_eq!(diag_slice::slice_due(n), n % 256 == 0); }
 }
 
 #[test]

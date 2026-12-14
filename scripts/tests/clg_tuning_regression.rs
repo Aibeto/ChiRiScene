@@ -10,7 +10,7 @@ fn default_value(key: &str) -> f32 {
 fn conservative_p2_three_knobs() {
     assert_eq!(default_value("up_jump_threshold"), 0.55);
     assert_eq!(default_value("spike_jump_threshold"), 0.50);
-    assert_eq!(default_value("up_rate_limit_ticks"), 4.0);
+    assert_eq!(default_value("up_rate_limit_ticks"), 3.0);
 }
 #[test]
 // ponytail: regression-guard scope is the template text only — keeps authors from silently weakening the self-check assertion text back to a bound; the behavioral invariant is enforced by replay_clg.py's `selfcheck` invocation, which is where the strictness actually lives. This test does not freeze config values; it will keep passing when default knobs are later retuned.
@@ -43,10 +43,10 @@ fn high_zone_gate_knobs() {
     }
 }
 #[test]
-fn preserve_target_ceiling_and_previous_delay() {
+fn preserve_target_ceiling_and_current_scene_delay() {
     assert_eq!(default_value("up_threshold"), 0.88);
     assert_eq!(default_value("steady_decay_target_ratio"), 0.90);
     assert_eq!(default_value("perf_ceil"), 1.0);
     assert_eq!(default_value("spike_decay"), 0.10);
-    assert!(FEATURE.lines().any(|line| line == "scene_mode_delay_secs: 3000"));
+    assert!(FEATURE.lines().any(|line| line == "scene_mode_delay_secs: 120"));
 }
