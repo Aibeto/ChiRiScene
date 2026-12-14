@@ -53,19 +53,20 @@
 
 ### 8xx
 
-| SoC      | 常见名称            | 适配情况 | 累计推理量  | 帕累托前沿 | 不启用 | 测试设备                              |
-| -------- | ------------------- | -------- | ----------- | ---------- | ------ | ------------------------------------- |
-| msm8996  | Snapdragon 820/821  | 就绪     | -           | - [x]      | - [ ]  | -                                     |
-| msm8998  | Snapdragon 835      | 就绪     | -           | - [x]      | - [ ]  | -                                     |
-| sdm845   | Snapdragon 845      | 就绪     | -           | - [x]      | - [ ]  | -                                     |
-| sm8150   | Snapdragon 855      | 就绪     | -           | - [x]      | - [ ]  | -                                     |
-| sm8150ac | Snapdragon 855+     | 就绪     | -           | - [x]      | - [ ]  | -                                     |
-| sm8250   | Snapdragon 865      | 就绪     | 116,128     | - [x]      | - [ ]  | -                                     |
-| sm8350   | Snapdragon 888      | 就绪     | -           | - [x]      | - [ ]  | -                                     |
-| sm8475   | Snapdragon 8+ Gen 1 | 测试     | -           | - [ ]      | - [ ]  | -                                     |
-| sm8550   | Snapdragon 8 Gen 2  | 适配     | 568,113,527 | - [x]      | - [ ]  | PHB110 / PGEM10 / 2210132C / MEIZU 20 |
-| sm8650   | Snapdragon 8 Gen 3  | 测试     | 47,820,937  | - [x]      | - [ ]  | PJX110                                |
-| sm8750   | Snapdragon 8 Elite  | 测试     | 16,665,188  | - [x]      | - [ ]  | 2410DPN6CC                            |
+| SoC      | 常见名称                 | 适配情况 | 累计推理量  | 帕累托前沿 | 不启用 | 测试设备                              |
+| -------- | ------------------------ | -------- | ----------- | ---------- | ------ | ------------------------------------- |
+| msm8996  | Snapdragon 820/821       | 就绪     | -           | - [x]      | - [ ]  | -                                     |
+| msm8998  | Snapdragon 835           | 就绪     | -           | - [x]      | - [ ]  | -                                     |
+| sdm845   | Snapdragon 845           | 就绪     | -           | - [x]      | - [ ]  | -                                     |
+| sm8150   | Snapdragon 855           | 就绪     | -           | - [x]      | - [ ]  | -                                     |
+| sm8150ac | Snapdragon 855+          | 就绪     | -           | - [x]      | - [ ]  | -                                     |
+| sm8250   | Snapdragon 865           | 就绪     | 116,128     | - [x]      | - [ ]  | -                                     |
+| sm8350   | Snapdragon 888           | 就绪     | -           | - [x]      | - [ ]  | -                                     |
+| sm8475   | Snapdragon 8+ Gen 1      | 测试     | -           | - [ ]      | - [ ]  | -                                     |
+| sm8550   | Snapdragon 8 Gen 2       | 适配     | 568,113,527 | - [x]      | - [ ]  | PHB110 / PGEM10 / 2210132C / MEIZU 20 |
+| sm8650   | Snapdragon 8 Gen 3       | 测试     | 47,820,937  | - [x]      | - [ ]  | PJX110                                |
+| sm8750   | Snapdragon 8 Elite       | 测试     | 16,665,188  | - [x]      | - [ ]  | 2410DPN6CC                            |
+| sm8850   | Snapdragon 8 Elite Gen 5 | 测试     | -           | - [x]      | - [ ]  | popsicle                              |
 
 ### sm8550 2026-12-10 四包复核（PHB110 / 50302）
 
@@ -79,14 +80,14 @@
 
 这不是跨机型绝对值对照；四包同设备同版本，可用于场景排序。
 
-| 场景 | 四包实测 | 主要位置 | 结论 |
-| --- | --- | --- | --- |
-| 王者 `fas` | 6.28–6.55 W，GPU 49–56%，占包能量 6–21% | FAS `initial_target_gear` / `evaluate_gear` | 43 次接管记录全部以 185fps 起步；60↔120 配对 182 次，属无帧证据跳档 |
+| 场景               | 四包实测                                                  | 主要位置                                      | 结论                                                                |
+| ------------------ | --------------------------------------------------------- | --------------------------------------------- | ------------------------------------------------------------------- |
+| 王者 `fas`         | 6.28–6.55 W，GPU 49–56%，占包能量 6–21%                   | FAS `initial_target_gear` / `evaluate_gear`   | 43 次接管记录全部以 185fps 起步；60↔120 配对 182 次，属无帧证据跳档 |
 | QQ `boost/default` | boost 3.19–3.69 W，default 2.76–3.72 W，合计占能量 20–33% | `determine_mode` / CLG boost `on_load_update` | 1210 包 boost 段 31.7 Wh；`big util<0.2` 有 72,648 tick，属空转地板 |
-| B 站 `playback` | 3.01–3.18 W，GPU 10–12%，占能量 18–25% | tuned `playback` / CLG | CPU 动态仅 0.85 W，显示与外围占多数；压频收益有限，不作为首要目标 |
-| 通话 `incallui` | 亮屏 3.3–4.0 W；1210 息屏仅 0.69 W | `SceneMode` / `.OplusInCallActivity` | 整机高功率主要在亮屏/外围；息屏调度可动约 0.2–0.3 W |
-| 网易云 `default` | 2.74–3.31 W，GPU 19–32% | CLG default | 与 B 站同量级，稳态播放不是调度异常 |
-| 蓝牙 `default` | 1.76–4.72 W，1129 有 57.6% 样本息屏 | `SceneMode` | 长息屏窗口被 3000s 门槛挡住；属门槛问题而非频率选择 |
+| B 站 `playback`    | 3.01–3.18 W，GPU 10–12%，占能量 18–25%                    | tuned `playback` / CLG                        | CPU 动态仅 0.85 W，显示与外围占多数；压频收益有限，不作为首要目标   |
+| 通话 `incallui`    | 亮屏 3.3–4.0 W；1210 息屏仅 0.69 W                        | `SceneMode` / `.OplusInCallActivity`          | 整机高功率主要在亮屏/外围；息屏调度可动约 0.2–0.3 W                 |
+| 网易云 `default`   | 2.74–3.31 W，GPU 19–32%                                   | CLG default                                   | 与 B 站同量级，稳态播放不是调度异常                                 |
+| 蓝牙 `default`     | 1.76–4.72 W，1129 有 57.6% 样本息屏                       | `SceneMode`                                   | 长息屏窗口被 3000s 门槛挡住；属门槛问题而非频率选择                 |
 
 **卡顿/高功耗定位**
 
@@ -129,17 +130,17 @@
 `scene_fit.txt`。B 站按 big 簇 `playback_fps` 事件率分层：视频页 `10.4%~12.2%`，
 交互页 `1.4%~8.1%`，因此不再把所有 B 站页面锁进 playback。
 
-| 场景 | 证据 | 调整 |
-| --- | --- | --- |
-| B 站浏览/空间/Web | `MainActivityV2` 8.1%、`UserPortrait` 6.3%、`General` 3.8%、`Compose` 4.8%、`MWeb` 1.4%；视频页 10.4%~12.2% | whitelist 增加 `activity-first`；新增 6 个交互页 default + `.45/.95`；59,588 big tick |
-| 网易云播放器 | 1210 `PlayerActivity` 129,227 tick，big util .51 / under 3.78 / f .51；四包 package 23.43Wh | activity 改 `reduce`；`.45/.95/.06/120ms` |
-| DeepSeek/Pixez | big util .41/.43，under 3.54/3.77 | activity 改 `reduce` |
-| 网易云 Icon/Outlook/aimemory/Moondrop/Haven/PhotoView | under 3.23~3.66，低 f/max | activity 改 `reduce` |
-| 桌面 Launcher | 267,184 tick，big util .32 / under 3.28 / f .33 | activity 改 `reduce`，触摸兜底 |
-| 高德导航 | 1202 `com.autonavi.map.activity.SplashActivity` 22,912 big tick，util .58/f .57 | default，`.45/.95/.06` |
-| Edge 浏览 | Ruby Main 38,191 tick；ChromeTabbed 3,978 tick | `.45/.95`，不改模式 |
-| QQ 空间/图库 | QZone/FeedPro/Gallery 长列表 | `.5/.95`，保留 default/boost |
-| 飞书/千牛聊天 | `ChatWindowActivity`、`ChatActivity` 长停留 | `.5/.95`，保留原模式 |
+| 场景                                                  | 证据                                                                                                        | 调整                                                                                  |
+| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| B 站浏览/空间/Web                                     | `MainActivityV2` 8.1%、`UserPortrait` 6.3%、`General` 3.8%、`Compose` 4.8%、`MWeb` 1.4%；视频页 10.4%~12.2% | whitelist 增加 `activity-first`；新增 6 个交互页 default + `.45/.95`；59,588 big tick |
+| 网易云播放器                                          | 1210 `PlayerActivity` 129,227 tick，big util .51 / under 3.78 / f .51；四包 package 23.43Wh                 | activity 改 `reduce`；`.45/.95/.06/120ms`                                             |
+| DeepSeek/Pixez                                        | big util .41/.43，under 3.54/3.77                                                                           | activity 改 `reduce`                                                                  |
+| 网易云 Icon/Outlook/aimemory/Moondrop/Haven/PhotoView | under 3.23~3.66，低 f/max                                                                                   | activity 改 `reduce`                                                                  |
+| 桌面 Launcher                                         | 267,184 tick，big util .32 / under 3.28 / f .33                                                             | activity 改 `reduce`，触摸兜底                                                        |
+| 高德导航                                              | 1202 `com.autonavi.map.activity.SplashActivity` 22,912 big tick，util .58/f .57                             | default，`.45/.95/.06`                                                                |
+| Edge 浏览                                             | Ruby Main 38,191 tick；ChromeTabbed 3,978 tick                                                              | `.45/.95`，不改模式                                                                   |
+| QQ 空间/图库                                          | QZone/FeedPro/Gallery 长列表                                                                                | `.5/.95`，保留 default/boost                                                          |
+| 飞书/千牛聊天                                         | `ChatWindowActivity`、`ChatActivity` 长停留                                                                 | `.5/.95`，保留原模式                                                                  |
 
 本轮不降低任何模式的 `perf_ceil`，交互页触摸后仍可到硬件最高频。第二批的收益仍属
 **频率/模式选择模型**，必须用下一包同 Activity 的 `batt_power_w`、触摸后 `up_wait`、
@@ -147,12 +148,12 @@
 
 同输入重放（生产 `on_load_update`、理想比例 sink，不代表整机功耗）：
 
-| 场景 | tick | p50 记录→重放 | p95 记录→重放 | 全体平均频率 |
-| --- | ---: | --- | --- | --- |
+| 场景                  |    tick | p50 记录→重放    | p95 记录→重放     | 全体平均频率     |
+| --------------------- | ------: | ---------------- | ----------------- | ---------------- |
 | B 站 7 交互页 default | 206,709 | 1228.8→902.4 MHz | 2323.2→1920.0 MHz | 1348.7→968.0 MHz |
-| 网易云 Player reduce | 129,227 | 1286.4→940.8 MHz | 1670.4→1228.8 MHz | 1205.4→811.7 MHz |
-| DeepSeek reduce | 42,226 | 864.0→940.8 MHz | 1920.0→998.4 MHz | 1144.4→795.8 MHz |
-| Pixez reduce | 24,485 | 844.8→729.6 MHz | 1670.4→998.4 MHz | 1014.6→776.9 MHz |
+| 网易云 Player reduce  | 129,227 | 1286.4→940.8 MHz | 1670.4→1228.8 MHz | 1205.4→811.7 MHz |
+| DeepSeek reduce       |  42,226 | 864.0→940.8 MHz  | 1920.0→998.4 MHz  | 1144.4→795.8 MHz |
+| Pixez reduce          |  24,485 | 844.8→729.6 MHz  | 1670.4→998.4 MHz  | 1014.6→776.9 MHz |
 
 DeepSeek 的 p50 反向上升来自 `reduce` 的 `perf_init=0.20` 爬坡段，p95/平均和簇均值仍下降；
 上机需把「首次进入后的 1~2 秒恢复段」与稳态段分开看。
@@ -165,11 +166,11 @@ main schema 45 列。新增 **35,704,007 行**（main 3,632,288 + aff 32,071,719
 `scripts/devimp/soc_batches.tsv` 复算。探针与场景整理保留于 `devimpbin/1214-135900/` 及
 `devimpbin/_analysis/1214-135900/`。
 
-| 场景 | 观测 | 判读边界 |
-| --- | --- | --- |
-| 白银之城 `com.happyelements.silverpalace` | 32,352 app tick；default/akmode；放电 1,914 样本，均值 5.68 W，CPU 温度均值 64.2°C；little/big/prime util .57/.70/.45，f/max .69 | 未采到该游戏 FPS 或目标档；功耗不单独证明调度异常 |
-| 卡拉彼丘 `com.idreamsky.klbqm` | 64,643 app tick；default/boost；default 放电 10,679 样本，均值 5.81 W，CPU 温度均值 57.4°C；little/big/prime util .60/.71/.36，f/max .70 | 未采到该游戏 FPS 或目标档；功耗不单独证明调度异常 |
-| 全包帧率与热状态 | status fps 非空 0/152,987；thermal cap 100% 样本为 152,987，电池温度均值 29.3°C；B 站播放活跃窗 >52ms 占 0.1%、>100ms 占 0.0% | thermal cap 样本数不等于持续时间；帧间隔直方图不是游戏 FPS |
+| 场景                                      | 观测                                                                                                                                     | 判读边界                                                   |
+| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
+| 白银之城 `com.happyelements.silverpalace` | 32,352 app tick；default/akmode；放电 1,914 样本，均值 5.68 W，CPU 温度均值 64.2°C；little/big/prime util .57/.70/.45，f/max .69         | 未采到该游戏 FPS 或目标档；功耗不单独证明调度异常          |
+| 卡拉彼丘 `com.idreamsky.klbqm`            | 64,643 app tick；default/boost；default 放电 10,679 样本，均值 5.81 W，CPU 温度均值 57.4°C；little/big/prime util .60/.71/.36，f/max .70 | 未采到该游戏 FPS 或目标档；功耗不单独证明调度异常          |
+| 全包帧率与热状态                          | status fps 非空 0/152,987；thermal cap 100% 样本为 152,987，电池温度均值 29.3°C；B 站播放活跃窗 >52ms 占 0.1%、>100ms 占 0.0%            | thermal cap 样本数不等于持续时间；帧间隔直方图不是游戏 FPS |
 
 本包支持将两款游戏纳入 FAS 白名单，但不能推出各自支持的最高帧率，也不能据总功耗调低性能。
 当前候选档分别为白银之城 30/45/60fps、卡拉彼丘 30/45/60/75/90fps；日志未采到游戏内可选帧率，
