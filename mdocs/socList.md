@@ -63,7 +63,7 @@
 | sm8250   | Snapdragon 865      | 就绪     | 116,128     | - [x]      | - [ ]  | -                                     |
 | sm8350   | Snapdragon 888      | 就绪     | -           | - [x]      | - [ ]  | -                                     |
 | sm8475   | Snapdragon 8+ Gen 1 | 测试     | -           | - [ ]      | - [ ]  | -                                     |
-| sm8550   | Snapdragon 8 Gen 2  | 适配     | 382,802,334 | - [x]      | - [ ]  | PHB110 / PGEM10 / 2210132C / MEIZU 20 |
+| sm8550   | Snapdragon 8 Gen 2  | 适配     | 568,113,527 | - [x]      | - [ ]  | PHB110 / PGEM10 / 2210132C / MEIZU 20 |
 | sm8650   | Snapdragon 8 Gen 3  | 测试     | 47,820,937  | - [x]      | - [ ]  | PJX110                                |
 | sm8750   | Snapdragon 8 Elite  | 测试     | 16,665,188  | - [x]      | - [ ]  | 2410DPN6CC                            |
 
@@ -71,8 +71,10 @@
 
 输入为 `devimpbin/logd_1127-031151.tar`、`logd_1129-001701.tar`、`logd_1202-203758.tar`、
 `logd_1210-164835.tar`；四包同为 Android 16 / kernel 5.15.197 / `ChiRiScene #5 (50302)`。
-累计新增 main 日志行 **14,168,529**（3,676,168 + 1,788,074 + 4,039,110 + 4,665,177），
-放电样本等效能量 **445.5 Wh**。探针输出保留在 `devimpbin/_analysis/<tag>/`，
+按 `soc_batches.tsv` 的 main+aff 全文件行数口径，四包共 **55 个字节去重批次**，
+累计新增 **163,775,715 行**（main 14,197,729 + aff 149,577,986）。此前表格只加了 main
+行数，漏记 aff 及少量 main 行；现已对齐账本。放电样本等效能量 **445.5 Wh**。
+探针输出保留在 `devimpbin/_analysis/<tag>/`，
 `hotspots.txt` 按 package/mode/cluster 汇总 tick 决策，`activity.txt` 按 Activity 汇总。
 
 这不是跨机型绝对值对照；四包同设备同版本，可用于场景排序。
@@ -154,6 +156,24 @@
 
 DeepSeek 的 p50 反向上升来自 `reduce` 的 `perf_init=0.20` 爬坡段，p95/平均和簇均值仍下降；
 上机需把「首次进入后的 1~2 秒恢复段」与稳态段分开看。
+
+### sm8550 2026-12-14 日志复核（PHB110 / StarSea #6）
+
+输入 `devimpbin/logd_1214-135900.tar`，13 个字节去重批次均为 sm8550 / PHB110、
+Android 16 / kernel 5.15.197；版本为 ChiRiScene #6 StarSea（versionCode 60000）。
+main schema 45 列。新增 **35,704,007 行**（main 3,632,288 + aff 32,071,719），累计值按
+`scripts/devimp/soc_batches.tsv` 复算。探针与场景整理保留于 `devimpbin/1214-135900/` 及
+`devimpbin/_analysis/1214-135900/`。
+
+| 场景 | 观测 | 判读边界 |
+| --- | --- | --- |
+| 白银之城 `com.happyelements.silverpalace` | 32,352 app tick；default/akmode；放电 1,914 样本，均值 5.68 W，CPU 温度均值 64.2°C；little/big/prime util .57/.70/.45，f/max .69 | 未采到该游戏 FPS 或目标档；功耗不单独证明调度异常 |
+| 卡拉彼丘 `com.idreamsky.klbqm` | 64,643 app tick；default/boost；default 放电 10,679 样本，均值 5.81 W，CPU 温度均值 57.4°C；little/big/prime util .60/.71/.36，f/max .70 | 未采到该游戏 FPS 或目标档；功耗不单独证明调度异常 |
+| 全包帧率与热状态 | status fps 非空 0/152,987；thermal cap 100% 样本为 152,987，电池温度均值 29.3°C；B 站播放活跃窗 >52ms 占 0.1%、>100ms 占 0.0% | thermal cap 样本数不等于持续时间；帧间隔直方图不是游戏 FPS |
+
+本包支持将两款游戏纳入 FAS 白名单，但不能推出各自支持的最高帧率，也不能据总功耗调低性能。
+当前候选档分别为白银之城 30/45/60fps、卡拉彼丘 30/45/60/75/90fps；日志未采到游戏内可选帧率，
+这些候选值仍需同版本观察确认。
 
 ## 三星 Exynos（Samsung）
 

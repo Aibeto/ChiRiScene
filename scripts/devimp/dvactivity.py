@@ -194,7 +194,7 @@ def collect(files, idx, charge_map):
     return data, unknown_rows, total_rows
 
 
-def row_line(pkg, act, sub, min_n):
+def row_line(pkg, act, sub, min_n, package_width, activity_width):
     """单行表体：pkg/act + 三簇 (util/over/under) + big 贴顶 + 功率。"""
     def cell(c):
         a = sub.get(c)
@@ -216,15 +216,16 @@ def row_line(pkg, act, sub, min_n):
         modes.update(a.modes)
     m = "/".join(k for k, _ in modes.most_common(2)) or "-"
     flag = "" if n >= min_n else " 样本不足"
-    return (f"{pkg[:26]:<26s} {act[:34]:<34s} {m:<10s} {n:6d} "
+    return (f"{pkg:<{package_width}s} {act:<{activity_width}s} {m:<10s} {n:6d} "
             f"{cell('little')} {cell('big')} {cell('prime')} {fr:5.2f} "
             f"{off * 100.0 / base if base else 0:5.1f}% {pn:6d} {pdis:6d} "
             f"{pav:5.2f} {wh:7.3f}{flag}")
 
 
-HEAD = (f"{'package':<26s} {'activity':<34s} {'mode':<10s} {'n':>6s} "
-        f"{'little ov/un/u':<18s} {'big ov/un/u':<18s} {'prime ov/un/u':<18s} "
-        f"{'f/max':>5s} {'屏off':>6s} {'snap':>6s} {'放电n':>6s} {'P_avg':>5s} {'Wh':>7s}")
+def head_line(package_width, activity_width):
+    return (f"{'package':<{package_width}s} {'activity':<{activity_width}s} {'mode':<10s} {'n':>6s} "
+            f"{'little ov/un/u':<18s} {'big ov/un/u':<18s} {'prime ov/un/u':<18s} "
+            f"{'f/max':>5s} {'屏off':>6s} {'snap':>6s} {'放电n':>6s} {'P_avg':>5s} {'Wh':>7s}")
 
 
 def main(argv=None):
@@ -275,10 +276,13 @@ def main(argv=None):
     # [report] 1. 按 app×activity（tick 样本降序）
     keys = sorted(data.keys(),
                   key=lambda k: -max((x.n for x in data[k].values()), default=0))
+    package_width = max(26, max((len(pkg) for pkg, _ in keys), default=0))
+    activity_width = max(34, max((len(act) for _, act in keys), default=0))
+    head = head_line(package_width, activity_width)
     out.append("## [1] 按 app × activity（util 列 = max_util 均值；ov/un = over/under_cores 均值；f/max = big 组选频贴顶）")
-    out.append(HEAD)
+    out.append(head)
     for k in keys[:a.top * 3]:
-        out.append(row_line(k[0], k[1], data[k], a.min_n))
+        out.append(row_line(k[0], k[1], data[k], a.min_n, package_width, activity_width))
     out.append("")
 
     # [report] 2. 按 app 聚合（activity 合并）
@@ -300,15 +304,15 @@ def main(argv=None):
             t.badw += aagg.badw
             t.modes.update(aagg.modes)
     out.append("## [2] 按 app（activity 合并；用于 app 级规则）")
-    out.append(HEAD)
+    out.append(head)
     for pkg in sorted(bypkg, key=lambda p: -max((x.n for x in bypkg[p].values()), default=0))[:a.top]:
-        out.append(row_line(pkg, "(*)", bypkg[pkg], a.min_n))
+        out.append(row_line(pkg, "(*)", bypkg[pkg], a.min_n, package_width, activity_width))
     out.append("")
 
     # [cand] 3/4. 规则候选
     def cand_rows(pred, title, hint):
         out.append(f"## {title}（{hint}）")
-        out.append(HEAD)
+        out.append(head)
         hit = 0
         for k in keys:
             sub = data[k]
@@ -319,7 +323,7 @@ def main(argv=None):
                 continue
             if not pred(big):
                 continue
-            out.append(row_line(k[0], k[1], sub, a.min_n))
+            out.append(row_line(k[0], k[1], sub, a.min_n, package_width, activity_width))
             hit += 1
             if hit >= a.top:
                 break
@@ -339,16 +343,16 @@ def main(argv=None):
     act_wh = sorted(((k, sum(x.wh() for x in sub.values())) for k, sub in data.items()),
                     key=lambda kv: -kv[1])
     out.append(f"## [5] 能量占比（样本等效 Wh = sum(W)/3600；总 {tot_wh:.3f} Wh）")
-    out.append(f"{'package':<26s} {'activity':<34s} {'Wh':>8s} {'占比':>7s}")
+    out.append(f"{'package':<{package_width}s} {'activity':<{activity_width}s} {'Wh':>8s} {'占比':>7s}")
     for k, w in act_wh[:a.top]:
-        out.append(f"{k[0][:26]:<26s} {k[1][:34]:<34s} {w:8.3f} {w * 100.0 / tot_wh if tot_wh else 0:6.1f}%")
+        out.append(f"{k[0]:<{package_width}s} {k[1]:<{activity_width}s} {w:8.3f} {w * 100.0 / tot_wh if tot_wh else 0:6.1f}%")
     out.append("")
     pkg_wh = sorted(((p, sum(x.wh() for x in sub.values())) for p, sub in bypkg.items()),
                     key=lambda kv: -kv[1])
     out.append("## [6] 能量占比（按 app）")
-    out.append(f"{'package':<34s} {'Wh':>8s} {'占比':>7s}")
+    out.append(f"{'package':<{max(34, package_width)}s} {'Wh':>8s} {'占比':>7s}")
     for p, w in pkg_wh[:a.top]:
-        out.append(f"{p[:34]:<34s} {w:8.3f} {w * 100.0 / tot_wh if tot_wh else 0:6.1f}%")
+        out.append(f"{p:<{max(34, package_width)}s} {w:8.3f} {w * 100.0 / tot_wh if tot_wh else 0:6.1f}%")
     out.append("")
 
     # [report] 7. 告警
