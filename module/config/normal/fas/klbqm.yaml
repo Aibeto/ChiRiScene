@@ -1,0 +1,15 @@
+# klbqm.yaml: [fas-rules]
+# FAS 配置：com.idreamsky.klbqm（卡拉彼丘）
+# 日志包 1214-135900：64,643 app tick，default/boost；有足够运行样本，但
+# status.csv 没有 FPS 值，未记录游戏内可选帧率。当前候选档为 30/45/60/75/90，需同版本上机观察。
+fas_rules:
+  fps_gears: [30.0, 45.0, 60.0, 75.0, 90.0]
+  fps_margin: 3.0
+  per_app_profiles:
+    com.idreamsky.klbqm:
+      target_fps: [30.0, 45.0, 60.0, 75.0, 90.0]
+      fps_margin: 3.0
+  perf_init: 0.50
+  migration_cost_ns: 400000
+  # FAS 电池温度护栏关闭；SoC thermal 仍保留内核级保护。
+  core_temp_threshold: 0.0

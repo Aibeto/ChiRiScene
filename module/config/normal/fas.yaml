@@ -10,6 +10,8 @@ fas:
     com.hypergryph.endfield: endfield
     # 白银之城（日志包 1214-135900 实际包名；游戏内 FPS 档位待同版本上机确认）
     com.happyelements.silverpalace: silvercity
+    # 卡拉彼丘（日志包 1214-135900 实际包名；游戏内 FPS 档位待同版本上机确认）
+    com.idreamsky.klbqm: klbqm
     com.levelinfinite.sgameGlobal: sgame
     # 王者荣耀**国服**（2026-09-22 8475 实测：国服玩家实际玩的是 tmgp.sgame，
     # 白名单此前只有国际版 sgameGlobal → 国服一直在 default 裸跑 4.65W）
