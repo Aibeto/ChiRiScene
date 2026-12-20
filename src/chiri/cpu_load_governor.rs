@@ -1848,6 +1848,23 @@ mod tests {
         assert!(result_rx.try_recv().unwrap());
     }
 
+    #[test]
+    fn ai_bias_refreshes_worker_effective_config() {
+        let cfg = clg_cfg(1, 0.85, 0.9, 20);
+        let expected_up = cfg.up_threshold - 0.01;
+        let expected_headroom = cfg.headroom_factor + 0.10;
+        let mut worker = test_worker(cfg, vec![0, 1, 2], 0.5, 0.5);
+        worker
+            .ai_up_threshold_delta
+            .store((-0.01_f32).to_bits(), Ordering::Relaxed);
+        worker
+            .ai_headroom_delta
+            .store(0.10_f32.to_bits(), Ordering::Relaxed);
+        worker.refresh_ai_bias();
+        assert!((worker.eff_cfg.up_threshold - expected_up).abs() < 1e-6);
+        assert!((worker.eff_cfg.headroom_factor - expected_headroom).abs() < 1e-6);
+    }
+
     /// 构造最小 ClusterState：只填决策路径需要的字段，写通道指向 /dev/null
     fn test_cluster(affected: Vec<usize>, current_perf: f32, last_util: f32) -> ClusterState {
         ClusterState {

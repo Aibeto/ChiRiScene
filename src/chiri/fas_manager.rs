@@ -720,4 +720,68 @@ mod tests {
         assert!(replaced.generation > first.generation);
         assert_eq!(manager.active_pid(), Some(replacement));
     }
+
+    #[test]
+    fn ai_control_wiring_applies_only_when_gate_enabled() {
+        let model_yaml = crate::common::embedded_config_file("normal/ai_model.yaml").unwrap();
+        let base_yaml = crate::common::embedded_config_file("normal/ai.yaml").unwrap();
+        let enabled_yaml = base_yaml.replace("control_enabled: false", "control_enabled: true");
+        let disabled_rt = crate::chiri::ai::AiRuntime::from_sources(base_yaml, model_yaml)
+            .expect("disabled runtime");
+        let enabled_rt = crate::chiri::ai::AiRuntime::from_sources(&enabled_yaml, model_yaml)
+            .expect("enabled runtime");
+        let proposal = crate::chiri::ai::AiProposal {
+            fas_perf_floor_delta: 0.05,
+            fas_temp_threshold_delta_c: 2.0,
+            ..Default::default()
+        };
+
+        let mut manager = active_manager();
+        manager
+            .instance
+            .as_mut()
+            .unwrap()
+            .controller
+            .set_temp_threshold(45.0);
+        let before = manager.ai_snapshot().unwrap();
+
+        let cpu = crate::chiri::cpu_load_governor::CpuLoadGovernor::new();
+        let mut tuned = crate::chiri::tuned::TunedGovernor::new(
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(FasSignal::new(false)),
+        );
+        let mut affinity = crate::chiri::affinity::AffinityManager::new(Arc::new(
+            crate::utils::SysPathExist::new(),
+        ));
+
+        assert!(!crate::chiri::ai::apply_proposal_if_enabled(
+            &disabled_rt,
+            &proposal,
+            false,
+            true,
+            "fas",
+            &cpu,
+            &mut tuned,
+            &mut manager,
+            &mut affinity,
+        ));
+        let unchanged = manager.ai_snapshot().unwrap();
+        assert!((unchanged.perf_floor - before.perf_floor).abs() < 1e-6);
+        assert!((unchanged.temp_threshold_c - 45.0).abs() < 1e-6);
+
+        assert!(crate::chiri::ai::apply_proposal_if_enabled(
+            &enabled_rt,
+            &proposal,
+            false,
+            true,
+            "fas",
+            &cpu,
+            &mut tuned,
+            &mut manager,
+            &mut affinity,
+        ));
+        let applied = manager.ai_snapshot().unwrap();
+        assert!((applied.perf_floor - before.perf_floor - 0.05).abs() < 1e-5);
+        assert!((applied.temp_threshold_c - 47.0).abs() < 1e-6);
+    }
 }
