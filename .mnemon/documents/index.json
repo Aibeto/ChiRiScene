@@ -469,6 +469,43 @@
       "contentHash": "862359ed7a0afb23ddb374373295827b77c3e9fbe24cac8fdad50c3524271d38",
       "sizeBytes": 4025,
       "memoryBodyIds": []
+    },
+    {
+      "id": "bafee567-bb7f-42a9-8d55-22f6820f01bd",
+      "title": "ChiRi 慢速 AI 调度辅助层（2026-12-21 收口）",
+      "description": "schema 2 45→8→7 人工先验 MLP、500ms/1s/5s 节拍、内部总闸与 CLG/Tuned/FAS/EEM 接线；默认影子控制关闭，真机与训练待办",
+      "status": "active",
+      "filename": "chiri-ai-scheduler-2026-12-21-bafee567.md",
+      "relativePath": "documents/active/chiri-ai-scheduler-2026-12-21-bafee567.md",
+      "sourcePaths": [
+        "src/chiri/ai.rs",
+        "module/config/normal/ai.yaml",
+        "module/config/normal/ai_model.yaml",
+        "src/chiri/mod.rs",
+        "src/chiri/cpu_load_governor.rs",
+        "src/chiri/tuned.rs",
+        "src/chiri/fas_manager.rs",
+        "src/scheduler/fas/controller.rs",
+        "src/scheduler/fas/frame_pipeline.rs",
+        "src/chiri/affinity.rs",
+        "src/logger.rs",
+        "agentsdocs/02-convention.md",
+        "agentsdocs/03-chiri.md",
+        "agentsdocs/04-hard-lessons.md",
+        "agentsdocs/05-maint.md",
+        "agentsdocs/07-todos.md",
+        ".dsh/docs/2026-12-21-AI慢速调度辅助层.md"
+      ],
+      "sessionIds": [
+        "session-01a291d6-f21e-7492-ac95-73f288593217"
+      ],
+      "createdAt": "2026-12-20T18:24:04.028Z",
+      "updatedAt": "2026-12-20T18:24:04.028Z",
+      "lastAccessedAt": "2026-12-20T18:24:04.028Z",
+      "revision": 1,
+      "contentHash": "46d91936b1af2bb2b28128ac07aedd16f1c82577aba90e00c743eedba1ee16a5",
+      "sizeBytes": 4275,
+      "memoryBodyIds": []
     }
   ]
 }

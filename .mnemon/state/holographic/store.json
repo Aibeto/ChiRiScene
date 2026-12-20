@@ -826,6 +826,29 @@
       "importance": 5,
       "createdAt": "2026-11-22T09:37:08.810Z",
       "updatedAt": "2026-11-22T09:37:08.810Z"
+    },
+    {
+      "id": "holo-27af6893-6426-49ea-8658-af9b9a244c31",
+      "content": "ChiRi 慢速 AI 调度辅助层（2026-12-21 收口，影子优先）：代码 719a480/14bf59b，`src/chiri/ai.rs` + `normal/{ai,ai_model}.yaml`；schema 2 是人工先验 45→8→7 tanh MLP（非训练产物）。当前 `shadow_enabled=true`、`control_enabled=false`：CLG/Tuned/FAS/EEM 接线能力已具备但不得实际接管；总闸只能由 `AiRuntime` 内部推导，禁止外部 bool 绕过，`vector/frozen/contingency/babel/down/doze/scenemode` 拒绝。节拍=控制亮屏 500ms、影子亮屏 1s、息屏 5s；复用现有缓存、不新增采样线程；绝不改 `perf_ceil`/不直接写 sysfs，消费者二次钳制保留（CLG ≥0.05 间隔、FAS `temp_threshold=0` 强制零偏置且两路径 floor 同源、EEM 滞回 ±0.10、CLG/Tuned 新接管与重载清零）。日志 `devimp/ai_*.log` 为 JSONL schema 2，仅 `dev_record` 写；`f/y/p/ctl` 不得混淆，`ctl=false` 即未落地；特征/归一化变更须升 `SCHEMA_VERSION` 并同步模型与 02/03/05/07。真机与训练未验，启用控制须用户明确授权。",
+      "category": "context",
+      "tags": [
+        "ai",
+        "scheduler"
+      ],
+      "entities": [
+        "ChiRi",
+        "AiRuntime",
+        "CLG",
+        "Tuned",
+        "FAS",
+        "EEM",
+        "SCHEMA_VERSION",
+        "perf_ceil"
+      ],
+      "trustScore": 1,
+      "importance": 5,
+      "createdAt": "2026-12-20T18:24:04.028Z",
+      "updatedAt": "2026-12-20T18:24:04.028Z"
     }
   ]
 }
