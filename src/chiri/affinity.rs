@@ -932,6 +932,9 @@ pub struct AffinityManager {
     eem_placement: bool,
     /// [eem] 相对成本改善阈值（0..1）
     eem_hysteresis: f32,
+    /// [ai] 配置层原始 EEM 滞回（每次 apply 刷新）与 AI 偏置（默认 0，仅控制总闸打开时写入）
+    eem_hysteresis_base: f32,
+    ai_eem_hysteresis_delta: f32,
     /// [eem] 参与门槛（util%）
     eem_min_util_pct: f32,
     /// [eem] 各 CPU 容量（真机 cpu_capacity 优先，缺则 soc.yaml [capacity]）：进程内一次解析
@@ -992,6 +995,8 @@ impl AffinityManager {
             eem: placement::Engine::new(),
             eem_placement: false,
             eem_hysteresis: energy_model::SWITCH_HYSTERESIS,
+            eem_hysteresis_base: energy_model::SWITCH_HYSTERESIS,
+            ai_eem_hysteresis_delta: 0.0,
             eem_min_util_pct: 8.0,
             core_caps: Vec::new(),
             narrow_pid: HashMap::new(),
@@ -1067,7 +1072,8 @@ impl AffinityManager {
             self.eem_release_all();
         }
         self.eem_placement = want_eem;
-        self.eem_hysteresis = cfg.eem_hysteresis;
+        self.eem_hysteresis_base = cfg.eem_hysteresis;
+        self.eem_hysteresis = (cfg.eem_hysteresis + self.ai_eem_hysteresis_delta).clamp(0.0, 1.0);
         self.eem_min_util_pct = cfg.eem_min_util_pct;
 
         let ranges = crate::common::chiri_core_ranges();
@@ -3404,6 +3410,27 @@ impl AffinityManager {
     /// 是否持有接管（cpuset 收窄 / 线程迁移 / uclamp 任一已应用）release 前先查此标志，避免周期路径对已释放管理器重复 release（每次都无条件回写后台组 uclamp.max 并打点）
     pub fn is_active(&self) -> bool {
         self.applied_kind != KIND_NONE || self.lab_static_mode.is_some()
+    }
+
+    /// [ai] 下发 EEM 迁移滞回偏置（默认 0；仅控制总闸打开时调用）：只影响跨簇候选切换的保守程度，
+    /// 钳在 ±0.10 内；下一次 apply 会以「配置原值 + 偏置」重算，不会累积。
+    pub fn set_ai_eem_hysteresis_delta(&mut self, delta: f32) {
+        let next = if delta.is_finite() {
+            delta.clamp(-0.10, 0.10)
+        } else {
+            0.0
+        };
+        if self.ai_eem_hysteresis_delta == next {
+            return;
+        }
+        self.ai_eem_hysteresis_delta = next;
+        self.eem_hysteresis =
+            (self.eem_hysteresis_base + self.ai_eem_hysteresis_delta).clamp(0.0, 1.0);
+    }
+
+    /// 当前生效的 EEM 滞回（含 AI 偏置；默认与配置值相同）
+    pub fn effective_eem_hysteresis(&self) -> f32 {
+        self.eem_hysteresis
     }
 
     pub fn release(&mut self) {

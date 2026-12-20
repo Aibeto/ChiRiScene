@@ -245,22 +245,23 @@ impl FasController {
 
     /// 护栏锁存状态机：≥temp_threshold 进入、<temp_threshold-3℃ 退出，迟滞防阈值边缘振荡；温度源 3s 刷新
     pub(super) fn update_thermal_hold(&mut self) {
-        if self.temp_threshold <= 0.0 || self.current_temperature <= 0.0 {
+        let threshold = self.effective_temp_threshold();
+        if threshold <= 0.0 || self.current_temperature <= 0.0 {
             self.thermal_hold = false;
             return;
         }
         if self.thermal_hold {
-            if self.current_temperature < self.temp_threshold - 3.0 {
+            if self.current_temperature < threshold - 3.0 {
                 self.thermal_hold = false;
             }
-        } else if self.current_temperature >= self.temp_threshold {
+        } else if self.current_temperature >= threshold {
             self.thermal_hold = true;
         }
     }
 
     /// 护栏激活期间的 perf 上限（None = 无护栏）
     pub(super) fn thermal_perf_cap(&self) -> Option<f32> {
-        if self.temp_threshold > 0.0 && self.thermal_hold {
+        if self.effective_temp_threshold() > 0.0 && self.thermal_hold {
             Some(self.cfg.core_temp_throttle_perf)
         } else {
             None

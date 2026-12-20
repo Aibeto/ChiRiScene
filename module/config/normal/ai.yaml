@@ -1,0 +1,17 @@
+# ai.yaml: [ai]
+# ChiRi 慢速 AI 调度辅助层。默认只做影子观察：复用 scheduler_ipc 的 1s 遥测快照做特征提取与推理，
+# 把输入/输出写到 devimp/ai_<MMDD-HHmmss>.log；不新增采样线程、不触碰任何 sysfs 调度节点。
+# control_enabled 是控制管线总闸：false 时即使模型给出建议，也绝不会进入 CLG / Tuned / FAS / EEM 亲和。
+# 需要先看一段时间影子日志、确认行为后再在源码里改为 true 并重新构建。
+ai:
+  shadow_enabled: true
+  control_enabled: false
+  # 建议值安全边界（模型输出先经 tanh 到 [-1,1]，再乘以下上限；代码内另有更紧的硬上限兜底）
+  limits:
+    clg_up_threshold_delta: 0.08
+    clg_headroom_delta: 0.10
+    tuned_headroom_delta: 0.10
+    steady_decay_step_delta: 0.02
+    fas_perf_floor_delta: 0.05
+    fas_temp_threshold_delta_c: 2.0
+    eem_hysteresis_delta: 0.05

@@ -142,6 +142,8 @@ pub struct TunedGovernor {
     act_override: Option<Arc<crate::monitor::config::ActivityParamOverride>>,
     /// 叠加 activity 覆盖后的有效特调参数（无覆盖时与 `self.cfg` 相同）
     eff_cfg: SpecialTunedConfig,
+    /// [ai] 慢速 AI 偏置（默认全 0；仅在控制总闸打开时写入）
+    ai_bias: crate::chiri::ai::TunedAiBias,
 }
 
 impl TunedGovernor {
@@ -159,11 +161,41 @@ impl TunedGovernor {
             // [activity_params] 初值：无覆盖，有效配置 = 特调配置本身（与加该机制前逐位一致）
             act_override: None,
             eff_cfg: SpecialTunedConfig::default(),
+            ai_bias: crate::chiri::ai::TunedAiBias::default(),
         }
     }
 
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// [ai] 设置 Tuned 偏置（仅在控制总闸打开时调用）；立即重算 eff_cfg，不重建 worker、不重置状态。
+    pub fn set_ai_bias(&mut self, bias: crate::chiri::ai::TunedAiBias) {
+        if self.ai_bias == bias {
+            return;
+        }
+        self.ai_bias = bias;
+        self.rebuild_eff_cfg();
+    }
+
+    /// [ai] 重建 eff_cfg = 模式配置 + activity 覆盖 + AI 偏置（偏置只动 headroom / steady_decay_step，不改 perf_ceil）。
+    fn rebuild_eff_cfg(&mut self) {
+        self.eff_cfg = self.cfg.clone();
+        if let Some(ov) = self.act_override.as_deref() {
+            if let Some(v) = ov.headroom {
+                self.eff_cfg.headroom = v;
+            }
+            if let Some(v) = ov.util_smoothing {
+                self.eff_cfg.util_smoothing = v;
+            }
+            if let Some(v) = ov.hysteresis {
+                self.eff_cfg.hysteresis = v;
+            }
+            if let Some(ms) = ov.down_hold_ms {
+                self.eff_cfg.down_hold_ms = ms;
+            }
+        }
+        crate::chiri::ai::apply_tuned_bias_to_config(&mut self.eff_cfg, self.ai_bias);
     }
 
     /// 接管全部 cpufreq policy：1) 先 release 清上次状态；2) 逐 policy 读可用频率与 affected_cpus 判定核心组；3) 快照 governor/min/max，写默认调速器（common.rs [governor] 选型）、min 压硬件最低（只调 max）；4) 初始 max = 硬件最高
@@ -175,6 +207,7 @@ impl TunedGovernor {
         self.release();
         self.cfg = cfg.clone();
         self.cfg.normalize();
+        self.ai_bias = crate::chiri::ai::TunedAiBias::default();
         // [activity_params] 接管时先按模式原参数派生有效配置（覆盖由首 tick 的 refresh 叠加）
         self.act_override = None;
         self.eff_cfg = self.cfg.clone();
@@ -504,6 +537,7 @@ impl TunedGovernor {
     pub fn reload_config(&mut self, cfg: &SpecialTunedConfig) {
         self.cfg = cfg.clone();
         self.cfg.normalize();
+        self.ai_bias = crate::chiri::ai::TunedAiBias::default();
         // [activity_params] 模式参数变了，有效配置要按当前覆盖重算（act_override 置 None 让下一 tick 必重算）
         self.act_override = None;
         self.eff_cfg = self.cfg.clone();
@@ -626,7 +660,7 @@ impl TunedGovernor {
         let Some(ov) = crate::monitor::app_detect::current_activity_params() else {
             if self.act_override.is_some() {
                 self.act_override = None;
-                self.eff_cfg = self.cfg.clone();
+                self.rebuild_eff_cfg();
             }
             return;
         };
@@ -637,21 +671,8 @@ impl TunedGovernor {
         {
             return;
         }
-        self.eff_cfg = self.cfg.clone();
-        if let Some(v) = ov.headroom {
-            self.eff_cfg.headroom = v;
-        }
-        if let Some(v) = ov.util_smoothing {
-            self.eff_cfg.util_smoothing = v;
-        }
-        if let Some(v) = ov.hysteresis {
-            self.eff_cfg.hysteresis = v;
-        }
-        if let Some(ms) = ov.down_hold_ms {
-            // 特调 down_hold_ms 本就是毫秒，直接沿用（normalize 已钳到 5s 内）
-            self.eff_cfg.down_hold_ms = ms;
-        }
         self.act_override = Some(ov);
+        self.rebuild_eff_cfg();
         debug!(
             "{}",
             t_with_args(

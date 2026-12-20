@@ -371,6 +371,11 @@ fn recv_unless_stopped(
 struct CoreGroupWorker {
     cluster: ClusterState,
     cfg: CpuLoadGovernorConfig,
+    /// [ai] 慢速 AI 偏置（默认全 0；仅在控制总闸打开且本簇活跃时由 scheduler 线程写入）
+    ai_bias: crate::chiri::ai::ClgAiBias,
+    ai_up_threshold_delta: Arc<AtomicU32>,
+    ai_headroom_delta: Arc<AtomicU32>,
+    ai_steady_decay_step_delta: Arc<AtomicU32>,
     restore: PolicyRestore,
     core_ranges: crate::common::CoreGroupRanges,
     /// [eem] 各 CPU 的容量（真机 cpu_capacity 优先，缺失按核心组回退 soc.yaml [capacity]；再缺 = None）
@@ -414,6 +419,43 @@ struct CoreGroupWorker {
 }
 
 impl CoreGroupWorker {
+    /// [ai] 同步 AI 偏置：读取共享原子量，变化时才重算 eff_cfg；默认（全 0）逐位等价于原行为。
+    fn refresh_ai_bias(&mut self) {
+        let next = crate::chiri::ai::ClgAiBias {
+            up_threshold_delta: f32::from_bits(self.ai_up_threshold_delta.load(Ordering::Relaxed)),
+            headroom_delta: f32::from_bits(self.ai_headroom_delta.load(Ordering::Relaxed)),
+            steady_decay_step_delta: f32::from_bits(
+                self.ai_steady_decay_step_delta.load(Ordering::Relaxed),
+            ),
+        };
+        if next != self.ai_bias {
+            self.ai_bias = next;
+            self.rebuild_eff_cfg();
+        }
+    }
+
+    /// [ai] 重建 eff_cfg = 模式配置 + activity 覆盖 + AI 偏置；AI 偏置只动阈值/余量/稳态步长，绝不改 perf_ceil。
+    fn rebuild_eff_cfg(&mut self) {
+        self.eff_cfg = self.cfg.clone();
+        if let Some(ov) = self.act_override.as_deref() {
+            if let Some(v) = ov.headroom {
+                self.eff_cfg.headroom_factor = v;
+            }
+            if let Some(v) = ov.util_smoothing {
+                self.eff_cfg.util_smoothing = v;
+            }
+            if let Some(v) = ov.hysteresis {
+                self.eff_cfg.write_deadzone = v;
+            }
+            if let Some(ms) = ov.down_hold_ms {
+                // CLG 的降频确认是 tick 计数，tick 周期由 scheduler 传入（160ms 档），按 160ms 近似折算并对齐到 ≥1 tick
+                self.eff_cfg.down_rate_limit_ticks =
+                    ((ms / CLG_TICK_MS_APPROX).max(1)).min(u32::MAX as u64) as u32;
+            }
+        }
+        crate::chiri::ai::apply_clg_bias_to_config(&mut self.eff_cfg, self.ai_bias);
+    }
+
     /// [activity_params] 每帧刷新「模式配置 + 当前 activity 覆盖」的有效配置
     ///
     /// 只在覆盖**实例变化**时重算：`Arc::ptr_eq` 命中即返回，稳态每帧只花一次加锁 + 一次指针比较。
@@ -427,7 +469,7 @@ impl CoreGroupWorker {
             // 覆盖撤销：回到模式原参数（只有曾生效过才需要重建）
             if self.act_override.is_some() {
                 self.act_override = None;
-                self.eff_cfg = self.cfg.clone();
+                self.rebuild_eff_cfg();
             }
             return;
         };
@@ -439,23 +481,8 @@ impl CoreGroupWorker {
         {
             return;
         }
-        self.eff_cfg = self.cfg.clone();
-        if let Some(v) = ov.headroom {
-            self.eff_cfg.headroom_factor = v;
-        }
-        if let Some(v) = ov.util_smoothing {
-            self.eff_cfg.util_smoothing = v;
-        }
-        if let Some(v) = ov.hysteresis {
-            self.eff_cfg.write_deadzone = v;
-        }
-        if let Some(ms) = ov.down_hold_ms {
-            // CLG 的降频确认是 tick 计数，tick 周期由 scheduler 传入（150ms 档），
-            // 这里按 160ms 缺省折算并对齐到 ≥1 tick（写死上限 5s 已在 normalize 钳过）
-            self.eff_cfg.down_rate_limit_ticks =
-                ((ms / CLG_TICK_MS_APPROX).max(1)).min(u32::MAX as u64) as u32;
-        }
         self.act_override = Some(ov);
+        self.rebuild_eff_cfg();
         debug!(
             "{}",
             t_with_args(
@@ -483,6 +510,8 @@ impl CoreGroupWorker {
             }
             // [fg_reset] 前台包换代：清空上一个 App 的负载画像（两条分支都要覆盖，故放在 recv 之前）
             self.refresh_fg_change();
+            // [ai] 偏置变化在下一次负载/触摸/超时 flush 前生效（默认全 0 时零变化）
+            self.refresh_ai_bias();
 
             let Some(received) = recv_unless_stopped(&self.load_rx, &self.stop, tick_interval)
             else {
@@ -1106,6 +1135,9 @@ impl CoreGroupWorker {
         touch: Arc<AtomicTouchState>,
         thermal_cap: Arc<AtomicU32>,
         thermal_free_above: Arc<AtomicU32>,
+        ai_up_threshold_delta: Arc<AtomicU32>,
+        ai_headroom_delta: Arc<AtomicU32>,
+        ai_steady_decay_step_delta: Arc<AtomicU32>,
         stop: Arc<AtomicBool>,
     ) -> Option<WorkerSpawn> {
         let pid = policy_id;
@@ -1316,6 +1348,10 @@ impl CoreGroupWorker {
             // `eff_cfg` 是「模式配置 + 当前 activity 覆盖」的派生结果，紧随 `cfg` 变化重算
             eff_cfg: cfg.clone(),
             cfg,
+            ai_bias: crate::chiri::ai::ClgAiBias::default(),
+            ai_up_threshold_delta,
+            ai_headroom_delta,
+            ai_steady_decay_step_delta,
             act_override: None,
             restore: PolicyRestore {
                 policy_id: restore.policy_id,
@@ -1440,6 +1476,10 @@ pub struct CpuLoadGovernor {
     thermal_cap: Arc<AtomicU32>,
     /// 压制豁免档（f32 bit pattern）：仅 `clamp_heavy=false` 时生效，ceiling >= 豁免档不钳制
     thermal_free_above: Arc<AtomicU32>,
+    /// [ai] 慢速 AI 偏置（默认全 0 = 逐位等价旧行为；只在控制总闸打开时由 scheduler 线程写入）
+    ai_up_threshold_delta: Arc<AtomicU32>,
+    ai_headroom_delta: Arc<AtomicU32>,
+    ai_steady_decay_step_delta: Arc<AtomicU32>,
     /// 是否处于接管状态（至少一个 Worker 启动成功才为 true）
     active: bool,
     /// 上一 tick 广播给 Worker 的负载缓冲；引用计数归 1 时下一 tick 原地复用，省每 tick 一次 Vec 分配
@@ -1457,6 +1497,9 @@ impl CpuLoadGovernor {
             touch: Arc::new(AtomicTouchState::new()),
             thermal_cap: Arc::new(AtomicU32::new(1.0_f32.to_bits())),
             thermal_free_above: Arc::new(AtomicU32::new(0.80_f32.to_bits())),
+            ai_up_threshold_delta: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+            ai_headroom_delta: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+            ai_steady_decay_step_delta: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
             active: false,
             load_buf: None,
         }
@@ -1468,6 +1511,21 @@ impl CpuLoadGovernor {
             .store(cap.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
         self.thermal_free_above
             .store(free_above.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    /// [ai] 下发 CLG 偏置（默认全 0；仅在控制总闸打开时调用）。Worker 在下一个负载/触摸 tick 读取并重算 eff_cfg。
+    pub fn set_ai_bias(&self, bias: crate::chiri::ai::ClgAiBias) {
+        self.ai_up_threshold_delta
+            .store(bias.up_threshold_delta.to_bits(), Ordering::Relaxed);
+        self.ai_headroom_delta
+            .store(bias.headroom_delta.to_bits(), Ordering::Relaxed);
+        self.ai_steady_decay_step_delta
+            .store(bias.steady_decay_step_delta.to_bits(), Ordering::Relaxed);
+    }
+
+    /// [ai] 清空偏置（模式切换/配置重载时从配置基线起步；下一次 AI tick 再按需下发）
+    fn reset_ai_bias(&self) {
+        self.set_ai_bias(crate::chiri::ai::ClgAiBias::default());
     }
 
     /// CLG 当前是否已接管 CPU 频率
@@ -1493,6 +1551,7 @@ impl CpuLoadGovernor {
     pub fn init_policies(&mut self, gov_cfg: &CpuLoadGovernorConfig) {
         // 接管前先撤掉「释放后钉最高频」的保护态，保证下面的接管快照拍的是系统原值而非钉频值
         crate::chiri::max_freq_pin::unpin("clg-init");
+        self.reset_ai_bias();
         self.stop_workers();
         self.cfg = gov_cfg.clone();
         self.normalize_cfg();
@@ -1514,6 +1573,9 @@ impl CpuLoadGovernor {
                 touch.clone(),
                 self.thermal_cap.clone(),
                 self.thermal_free_above.clone(),
+                self.ai_up_threshold_delta.clone(),
+                self.ai_headroom_delta.clone(),
+                self.ai_steady_decay_step_delta.clone(),
                 stop.clone(),
             );
 
@@ -1557,6 +1619,7 @@ impl CpuLoadGovernor {
     pub fn reload_config(&mut self, gov_cfg: &CpuLoadGovernorConfig) {
         // 同 init_policies：重建前先撤钉频保护态，避免新快照继承 min=max=hw_max
         crate::chiri::max_freq_pin::unpin("clg-reload");
+        self.reset_ai_bias();
         // 保存旧 Worker 的 policy 信息用于重建
         let policy_ids: Vec<i32> = self.workers.iter().map(|w| w.policy_id).collect();
         let policies = crate::chiri::get_cpu_policies();
@@ -1582,6 +1645,9 @@ impl CpuLoadGovernor {
                 touch.clone(),
                 self.thermal_cap.clone(),
                 self.thermal_free_above.clone(),
+                self.ai_up_threshold_delta.clone(),
+                self.ai_headroom_delta.clone(),
+                self.ai_steady_decay_step_delta.clone(),
                 stop.clone(),
             );
             if let Some((restore, (handle, load_tx))) = result {
@@ -1845,6 +1911,10 @@ mod tests {
         CoreGroupWorker {
             cluster: test_cluster(affected, current_perf, last_util),
             cfg: cfg.clone(),
+            ai_bias: crate::chiri::ai::ClgAiBias::default(),
+            ai_up_threshold_delta: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+            ai_headroom_delta: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
+            ai_steady_decay_step_delta: Arc::new(AtomicU32::new(0.0_f32.to_bits())),
             restore: PolicyRestore {
                 policy_id: 0,
                 governor: None,

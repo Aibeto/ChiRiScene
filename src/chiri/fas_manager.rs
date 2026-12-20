@@ -481,6 +481,19 @@ impl FasManager {
         self.instance.as_ref()?.controller.current_fps()
     }
 
+    /// [ai] 只读快照：供 AI 特征与影子日志使用，不推进引擎状态；无活跃实例返回 None。
+    pub fn ai_snapshot(&self) -> Option<crate::chiri::ai::FasAiSnapshot> {
+        self.instance.as_ref().map(|i| i.controller.ai_snapshot())
+    }
+
+    /// [ai] 下发 FAS 受限偏置（仅影响有效 perf floor / 温度保护阈值）；仅控制总闸打开时由 scheduler 调用。
+    pub fn set_ai_bias(&mut self, bias: crate::chiri::ai::FasAiBias) {
+        if let Some(inst) = self.instance.as_mut() {
+            inst.controller
+                .set_ai_bias(bias.perf_floor_delta, bias.temp_threshold_delta_c as f64);
+        }
+    }
+
     // [helpers]
     /// 每 FAS_TEMP_REFRESH 读一次温度源（按全局预识别刻度换算为 ℃），缓存 last_temp 并喂给引擎内部限温逻辑（core_temp_threshold=0 时引擎侧无效，此处照常喂）
     fn refresh_temperature(&mut self) {

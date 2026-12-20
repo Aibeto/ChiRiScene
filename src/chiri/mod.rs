@@ -174,6 +174,7 @@ fn eval_thermal_cap(temp_c: f32, current: f32, l: &ThermalLadder) -> f32 {
     }
 }
 
+pub mod ai;
 pub mod config;
 pub mod scheduler;
 // FAS（帧感知调度）：引擎位于 crate::scheduler::fas（算法层），ChiRi 侧由 fas_manager 提供多实例生命周期管理
@@ -2934,6 +2935,8 @@ pub fn start_scheduler_thread(
             // 温度滤波：MTK soc_max 跳变极大，不滤波会让热保护 cap 周期性 bang-bang 震荡
             let mut batt_filter = TempFilter::new(-10.0, 70.0, 10.0, 1.0);
             let mut cpu_filter = TempFilter::new(5.0, 110.0, 12.0, 3.0);
+            // [ai] 慢速 AI 调度辅助层：影子观察复用下方 1s 遥测快照，不新建线程；控制总闸默认关闭
+            let mut ai_runtime = crate::chiri::ai::AiRuntime::new();
             // panic 自愈：panic 被捕获后清理到安全态并重新进入事件循环（退避 + 连续崩溃上限），仅 channel 关闭才正常退出
             // [evt_loop]
             let mut ipc_restart_count: u32 = 0;
@@ -3260,6 +3263,7 @@ pub fn start_scheduler_thread(
                     let charge_state = read_battery_charge_state();
                     // fps 列：仅 FAS 激活时取活跃实例窗口均值，其余为 None → 写 "-"
                     let fas_fps = fas_mgr.current_fps();
+                    let fas_snapshot = fas_mgr.ai_snapshot();
                     // screen_prop 列：debug.tracing.screen_state 原始值，1s 轮询读取（缺失为 "-"）
                     let screen_prop_raw =
                         crate::monitor::screen_detect::read_screen_prop_raw()
@@ -3362,6 +3366,97 @@ pub fn start_scheduler_thread(
                     // power_avg_update 有副作用（PowerAVG 递推缓存更新），调用必须保留；返回值仅旧常驻通知用过，现已无消费者
                     let _power_now = crate::logger::power_avg_update(power_reading, use_average);
                     telemetry_log_counter += 1;
+                    // [ai] 慢速 AI 调度辅助层：复用本秒遥测/负载/热/FAS 快照，不新增采样与线程。
+                    // 影子模式只写 devimp/ai_*.log；控制总闸默认关闭（control_enabled=false），
+                    // 关闭时任何建议都不会进入 CLG/Tuned/FAS/EEM 消费者。
+                    {
+                        let activity_override =
+                            crate::monitor::app_detect::current_activity_params();
+                        let ai_cfg = {
+                            let cfg = config_clone.read().unwrap();
+                            (
+                                crate::chiri::ai::AiModeParams::from_config(
+                                    &cfg,
+                                    &current_mode,
+                                    activity_override.as_deref(),
+                                ),
+                                crate::chiri::energy_model::available(),
+                                cfg.affinity.eem_placement,
+                                affinity_mgr.effective_eem_hysteresis(),
+                                cfg.affinity.eem_min_util_pct,
+                            )
+                        };
+                        let (
+                            mode_params,
+                            eem_available,
+                            eem_placement,
+                            eem_hysteresis,
+                            eem_min_util_pct,
+                        ) = ai_cfg;
+                        let ai_input = crate::chiri::ai::AiInputSnapshot {
+                            mode: current_mode.clone(),
+                            package: fg_package.clone(),
+                            foreground_pid: crate::monitor::app_detect::get_current_pid(),
+                            screen_on: is_screen_on,
+                            halted,
+                            batt_temp_c: last_batt_temp,
+                            cpu_temp_c: last_cpu_temp,
+                            thermal_cap: thermal_cap_current,
+                            thermal_free_above: thermal_free_current,
+                            psi_cpu: tm.psi_cpu_some(),
+                            psi_io: tm.psi_io_some(),
+                            psi_mem: tm.psi_mem_some(),
+                            gpu_busy: tm.gpu_busy(),
+                            batt_voltage_v: batt_voltage,
+                            batt_current_a: batt_current,
+                            batt_power_w: batt_power,
+                            wakeups: last_bpf_stats.0,
+                            migrations: last_bpf_stats.1,
+                            freq_transitions: last_bpf_stats.2,
+                            core_utils: last_core_utils.clone(),
+                            clg_active: cpu_governor.is_active(),
+                            tuned_active: ak_governor.is_active(),
+                            fast_active: fast_lock.is_active(),
+                            affinity_active: affinity_mgr.is_active(),
+                            fas: fas_snapshot,
+                            mode_params,
+                            eem_available,
+                            eem_placement,
+                            eem_hysteresis,
+                            eem_min_util_pct,
+                            sweet_little_khz: crate::chiri::energy_model::curve(
+                                crate::common::CoreGroup::Little,
+                            )
+                            .map(|c| c.sweet_khz())
+                            .unwrap_or(0),
+                            sweet_big_khz: crate::chiri::energy_model::curve(
+                                crate::common::CoreGroup::Big,
+                            )
+                            .map(|c| c.sweet_khz())
+                            .unwrap_or(0),
+                            sweet_prime_khz: crate::chiri::energy_model::curve(
+                                crate::common::CoreGroup::Prime,
+                            )
+                            .map(|c| c.sweet_khz())
+                            .unwrap_or(0),
+                            activity_override: activity_override
+                                .as_ref()
+                                .is_some_and(|o| !o.is_empty()),
+                        };
+                        let control_gate = ai_runtime.control_gate_open(halted, is_screen_on);
+                        if let Some(obs) = ai_runtime.observe(ai_input, control_gate)
+                            && obs.control_gate_open
+                        {
+                            let _applied = crate::chiri::ai::apply_proposal_gated(
+                                obs.control_gate_open,
+                                &obs.proposal,
+                                &cpu_governor,
+                                &mut ak_governor,
+                                &mut fas_mgr,
+                                &mut affinity_mgr,
+                            );
+                        }
+                    }
                     // 常驻状态通知已移除，现仅 FAS 开环翻转沿触发（fas_manager）
                     // 开发记录 snap 行（1s）：开启 dev_record 才有 IO；前台包名行内自动填充
                     if let Some((cpu_cur, cpu_max, cpu_min, cpu_gov)) = cpu_snapshot {
