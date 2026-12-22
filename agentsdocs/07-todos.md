@@ -29,30 +29,6 @@
 > 20,064 条 status、KLBQM FAS 激活 2 次）。按用户要求忽略全部 `ai_*` 日志；本包 AI 影子层状态见他人文档，
 > 不作为本轮调度证据。证据与回退见 `.dsh/docs/2026-12-22-logd_1222-170710-调度复核.md`。
 
-- [x] **原生档锁/降档退避被帧静默误清（已修）**：`update_frame` 在 500ms 无帧后调用
-  `reset_frame_feedback()`，经 `reset_runtime()` 清掉 `native_gear_lock`、升档冷却与降档退避。两个 KLBQM
-  会话共 25 次 `45→60` 中有 23 次发生在 open-loop 恢复后 15s 内，且多次同秒 `45→60→45`。已将档位记忆
-  拆为 `reset_session_gear_state()`，仅在换游戏/重建会话/档位表变更时归零；帧静默、反馈暂停/恢复与
-  同游戏长间隔 `reset_runtime()` 均保留。回退 = 把档位字段重新放回 `reset_runtime()`。
-- [x] **高刷目标降档零回滞（已修）**：90fps 目标实测 83–85fps，旧 `tfps-10` 在 80fps 边界把目标误降到
-  75fps（75 目标实测约 70–74fps），两个 `90→75→90` 回摆分别只隔 16s / 7s。降档触发现为
-  `avg_fps < tfps - max(10, tfps*0.15)`（90fps 死区 13.5fps），高刷目标不再因 10fps 级正常波动在
-  相邻档间往返；原生档识别与 45fps 回退仍可达。回退 = 恢复固定 `tfps - 10`。
-- [x] **无实质增益的降档加速（已修）**：本包 3 条 `降档加速` 显示 `P 0.90 -> 0.90`（`perf_index`
-  约 0.897、上限 0.90，增益不足 0.005）。现增益 `<= 0.005` 直接进入降档确认，日志 P 值改三位小数；
-  1221 的 `1.00 -> 0.90` 反向降频仍由上一轮上限判断挡住。回退 = 恢复 `boosted > perf_index` 与两位小数。
-- [x] **逐线程 stat 路径误读线程组累计值（已修）**：170710 的 `@S` 刷新帧中，B 站 PID 30653 的 337 个
-  线程全部显示 `u=69–71`，KLBQM PID 5277 的 443 个线程全部显示 `u=100`，与进程总 CPU 用量同形。
-  根因是 `sample_one_tid` 读 `/proc/<tid>/stat`：Linux 对非主线程返回线程组累计 CPU 时间与进程
-  starttime，导致 `@S` util、EEM/亲和放置和 TID 复用身份核验全部失真。现改为
-  `/proc/<tid>/task/<tid>/stat`，并保留栈上 NUL 路径 + 直接 libc `open/read/close`（`OwnedFd` 保证
-  关闭）以去掉每 TID 的 `CString`/`File` 分配；采样频率、线程集与字段不减。回退 = 改回
-  `/proc/<tid>/stat`（会重现全体线程同 util 与线程 starttime 错误）。
-- [x] **逐线程 stat 热路径减分配（已落地，待真机测收益）**：`sample_one_tid` 由 `std::fs::File::open`
-  改为栈上 NUL 路径 + 直接 libc `open/read/close`（`OwnedFd` 保证关闭），去掉每 TID 一次 `CString`
-  堆分配与 `File` 包装；采样频率、线程集、comm/util/core/starttime/processor 字段不变。本包
-  `selfcost-build/2` 的 `tid_stat` 平均约 14.9ms/帧、占 `@S build` 约 62%，`@S build` 均值 22.99ms /
-  p95 37.59ms；真机收益仍以同版本 `selfcost` 与 `@S` 分位验收，禁止降采样/减字段换收益。
 - **卡拉彼丘帧率事实（撤回“未发现掉帧”）**：两会话共 1,598 条 FPS 样本，45 档稳定在 45.5–45.7fps
   （游戏原生 45 限帧），90 档 p50 为 83.3 / 85.1fps、p10 为 80.2 / 82.0fps，低于 90 目标约 5–7fps；
   同时存在 90→75 误降档与 45→60→45 同秒回摆。45 档的 `<60` 不能直接等同于 ChiRi 掉帧；90 档未达
@@ -61,12 +37,6 @@
   频率/温度与 `batt_power_w`，先区分 GPU/引擎上限、FPS 探针漏帧与 ChiRi 供给不足。现有数据 CPU
   频率与 FPS 负相关、GPU busy 66–68%、`thermal_cap` 恒 100，不能据此改 `klbqm.yaml` 的
   `fps_margin`/锁频/档位。
-- [x] **焦点探针 generation 串扰与预热归零（已修）**：`reconcile_fas_focus` 在 warmup/stale 时抢先
-  `set_frame_feedback_enabled(false)`，并让 `WindowRequest.generation` 复用会随反馈切换递增的
-  `FrameSource.generation`；一次 Focused 证据刚拿到就被下一次反馈切换作废，导致同一 PID 反复
-  detach/attach、预热归零和 open-loop 循环。本包 PID5277 共 9 次 uprobe 挂载、7 个间隔 ≤5s、最小 0s。
-  已新增只在新建实例/同包 PID 替换时递增的 `focus_generation` 供窗口探针使用，移除预热期抢先暂停；
-  反馈切换不再使窗口证据失效。回退 = 恢复共享 generation 与抢先暂停（会重现重挂循环）。
 - [ ] **真机验收**：① KLBQM 两个会话内 `45↔60` 30s 回摆应显著下降，90fps 目标稳定在 80–85fps 时不再
   出现 `90→75→90`，真实 45/90 档切换仍可达；② `降档加速` 不再出现 `new <= old`，`P` 三位小数可读；
   ③ `@S build` / `selfcost-build/2` 的 p95/max、`tid_stat` wall 与 worker CPU 变化，同时核对采样频率、
@@ -80,26 +50,9 @@
 > `x_devimp_1222-232605`，872,321 行）与 `devimpbin/logd_1222-233948.tar`（SM8550 / PHB110 / kalama，
 > 70006-ai，2 个 devimp 批次 `x_devimp_1222-231342` + `x_devimp_1222-233940`，共 1,203,229 行）。
 > 忽略全部 `ai_*` 日志。证据与回退见 `.dsh/docs/2026-12-23-logd_1222-232612-233948-调度复核.md`。
+> 订正：报告「改动与验证」段的 `module.prop` 为 `70004-ai` 是合并前主线工作区快照；合入 AI 分支后当前
+> `module/module.prop` 为 `70006-ai`，后续验收以此为准。
 
-- [x] **逐线程 stat 修复已在 70006-ai 生效**：`@S` 刷新帧中 KLBQM PID21167（451 线程）出现 9 个不同
-  `u` 值（主线程 3、Thread-18 55、RenderThread_1 31 等），不再是 170710 全体线程同为 69–71/100；
-  同 SM8550 的 `@S build` 均值由 170710 的 22.15/23.32ms 降到 20.56ms（max 849ms 长尾仍在），
-  SM8750 为 11.56ms / max 144ms；EEM `place dst_empty` 1,027→0、`restore fg_group_reset` 7,383→496、
-  `pin normal_busy` 6,840→2（会话时长不同，方向性证据）。回退 = 恢复 `/proc/<tid>/stat`
-  （会重现全体线程同 util）。
-- [x] **焦点探针异步竞态与重复挂载（已修）**：70006-ai 的 4.4h 会话仍有 34 次 `已挂载 uprobe`，
-  KLBQM PID21167 激活同秒 2 次、退出前 4s 内 4 次；PID801 激活同秒 2 次、截图返回后 4s 内 4 次；
-  同包 29 次进入 open-loop / 27 次恢复、67 条「帧反馈静默」、2 条持续 10s 通知。现以同会话缓存 +
-  一次性 5s 探针启动宽限覆盖异步 `dumpsys`，不再在 `fast_same`/反馈切换/同会话返回 invalidate；
-  过滤前台失去 owner 立即清缓存、TTL 过期仍走 `Grace`。回退 = 恢复原 invalidate 与无启动宽限。
-- [x] **`45↔60` 普通降档重入回摆（已修）**：70006-ai KLBQM 两会话仍有 12 次 `45↔60`（5 次 `45→60`、
-  7 次 `60→45`），部分 `60→45` 未命中 native（stddev 高）导致 `native_gear_lock=None`，随后约
-  50fps 被普通/低 perf 启发式抬回 60；`native_locked` 时旧 `avg>=next-10` 也被瞬时 111fps 骗过。
-  已加 `strong_reentry = native_locked || recently_downgraded_from(next)`（60s 窗），重入要求
-  长/短窗均 ≥ `next-5` 且跳过两条低 perf 启发式，保留 `overshoot>1.35` 快车道。
-- [x] **预热被误记成帧静默/开环（已修）**：新增 `frame_feedback_silent()`；`uses_load_control()` 仍含
-  12 帧预热（控制不变），但 reset 后 500ms 等待首帧不算静默，`fas-loop-open` 与开环通知只按真实静默
-  翻转；不再在激活瞬间打「帧反馈静默，进入开环」或误计 10s 通知。
 - [ ] **真机验收（逐项记录）**：① 新版本 KLBQM 激活/退出/截图返回期间同一 PID 不再出现 1–4s 内多次
   `已挂载 uprobe`，open-loop/帧反馈静默错误显著下降；② 45/60 目标在约 50fps 时不再 `45↔60` 往返，
   真实 60/90fps 证据仍能升档；③ 90 档仍低于目标时确认 P 值/频率/功耗变化与 FPS 一致，`thermal_cap`
@@ -112,9 +65,6 @@
 - [ ] **`com.Sunborn.SnqxExilium` 场景归属待补证**：SM8750 包中 14m18s 全在 `mode=default`
   （858 snap、4.90W、CPU 62.3°C、GPU 中位 55%），无 FPS 采集（未进 FAS）。它是 3D 游戏，是否加入
   FAS/特调及候选档位需先在游戏内确认可选帧率并取得同版本 FPS；当前不猜配置、不改白名单。
-- [x] **`socList` 只按新增批次累加**：追加 `1222-232605`（sm8750，872,321 行）、`1222-231342`
-  （sm8550，1,140,711 行）、`1222-233940`（sm8550，62,518 行）；sm8550 `631,490,980 → 632,694,209`，
-  sm8750 `16,665,188 → 17,537,509`。未改其他 SoC 或历史段落，未清理 `devimpbin/` 下解包目录。
 
 ### 2026-12-10 四包调度复核（已落地，待真机复核）
 
@@ -214,19 +164,21 @@
 - Pixez `MainActivity` 降 reduce，24,485 tick：p95 `1670.4→998.4MHz`，
   平均 `1014.6→776.9MHz`。
 
-### 慢速 AI 调度辅助层（2026-12-21 收口，影子优先）
+### 慢速 AI 调度辅助层（2026-12-21 收口，2026-12-22 CLG-EEM 受限控制观察）
 
-> 实现与契约见 `agentsdocs/03-chiri.md`「慢速 AI 调度辅助层」与 `agentsdocs/02-convention.md` 同名小节；代码收口在 `719a480`、`14bf59b`。默认 `normal/ai.yaml`: `shadow_enabled: true` / `control_enabled: false`；模型 `chiri-ai-v0.2-prior` 是人工先验，schema 2（45→8→7 tanh MLP），尚未训练。控制链路 CLG/Tuned/FAS/EEM 已接线并有单测，但当前运行禁止实际接管。
+> 实现与契约见 `agentsdocs/03-chiri.md`「慢速 AI 调度辅助层」与 `agentsdocs/02-convention.md` 同名小节；代码收口在 `719a480`、`14bf59b`、`59c0e8c`。当前测试版 `normal/ai.yaml`: `shadow_enabled: true` / `control_enabled: true` / `control_targets.clg_eem: true`（`tuned/fas: false`）/ `preference_offset: 0`（能力预留接口，范围 `[-4,+4]`，尚无外部调用方）；模型 `chiri-ai-v0.3-calibrated` 在 45→8→7 人工先验 MLP（schema 2）上仅做输出层 `b2` 日志零偏校准（`scripts/devimp/dvai.py`），仍非训练产物、**不是真正意义上的 AI 模型**。2026-12-22 用户已明确授权 CLG-EEM 受限控制观察；Tuned/FAS 控制未授权。
 
-- [ ] **真机影子验收（控制保持关闭）**：2026-12-22 已离线核对 `1222-011534` 的 43,226 条与合并修复后 `1222-170710`（70004-ai）的 19,831 条 schema 2 JSONL，均解析错误 0、`ctl=false` 全量；后者含真实 `mode=fas` 1,704 条（`klbqm` 2 次激活），但软件温控关闭（`thermal_cap` 恒 100、FAS `tth=0`）且无 DOWN/禁控模式样本，控制继续关闭。仍需补采热保护/DOWN/禁控场景后再进入离线回放与训练；真机验收前不得声称运行时收益或控制效果。
-- [ ] **离线回放与权重训练**：只用同 SoC/版本/`schema=2` 且 `model` 一致的数据，以 `f`（或 `in`+同版历史重建）做离线回放；训练/校准输出权重，保留 7 个输出的边界与符号语义。若特征顺序/归一化变化，先递增 `SCHEMA_VERSION` 并同步 `ai_model.yaml`、03/05 文档；训练产物落地前不得把 `v0.2-prior` 称为「训练模型」。
-- [ ] **启用控制的前置（未授权）**：必须由用户明确要求，先完成离线回放/风险评估并定义可观测触发条件与字段级回退（`control_enabled=false` 重新构建）；不得做同版本并行/交错 A/B，优先离线重放与同版本影子观察，再考虑同场景跨版本观察。启用后验证 500ms 节拍，且仍须拒绝 `vector/frozen/contingency/babel/down/doze/scenemode`、不改 `perf_ceil`。
+- [ ] **CLG-EEM 受限控制真机观察（2026-12-22 已授权）**：2026-12-22 已核对两包 `70006-ai`（旧 `v0.2-prior`）真机日志：`logd_1222-232612`（sm8750，21,219 条）与 `logd_1222-233948`（sm8550，23,267 条，两段），共 44,486 条 AI JSONL 解析错误 0、`ctl=true` 只在亮屏且 `clg_active` 的 default/reduce/boost（19,212 / 15,624 条），playback/akmode/fas 与息屏全 `ctl=false`，Tuned/FAS 无下发，`p` 全在 limits 内，p99 ≤80µs、max 15.1ms，无 AI 告警；详见 `.dsh/docs/2026-12-22-logd_1222-232612-233948-分析.md`。2026-12-23 已基于该两包做输出层 `b2` 零偏校准，当前源码模型改为 `chiri-ai-v0.3-calibrated`（只改 `b2`，`b1/w1/w2` 仍是人工先验），详见 `.dsh/docs/2026-12-23-AI日志校准优化.md`。**旧两包无 `preference_offset`/`pref` 且 model=v0.2，不能作为 v0.3 的对照**：重新构建部署后先核对启动日志 `model=chiri-ai-v0.3-calibrated schema=2 shadow=true control=true preference_offset=0 control_targets=clg_eem:true tuned:false fas:false`、每行 `pref`，继续补齐 DOWN/禁控与软件温控开启场景，观察 `main_`/`aff_`/status 是否回退、抖动或异常写。回退 = 将 `control_enabled` 改回 `false` 重新构建。真机验收前不得声称收益或控制效果。
+- [ ] **离线回放与权重训练（v0.3 零偏校准已完成，训练权重未做）**：正式离线回放与训练权重只用同 SoC/版本/`schema=2` 且 `model` 一致的数据，以 `f`（或 `in`+同版历史重建）进行，保留 7 个输出的边界与符号语义；不得跨机型作功耗对照。2026-12-23 已用 `scripts/devimp/dvai.py` 对 `1222-232612`/`1222-233948` 的 34,836 条 `ctl=true` 样本完成跨机型诊断性 `b2` 零偏校准（`v0.3-calibrated`，平均 `y` 归零、状态排序保留），这是全局先验偏置修正，不是策略训练或按 SoC 训练；后续训练权重仍需独立验证，产物仍是浅层 MLP 偏置器，不等于真正意义的 AI 模型。若特征顺序/归一化变化，先递增 `SCHEMA_VERSION` 并同步 `ai_model.yaml`、03/05 文档；训练产物落地前不得把 `v0.3-calibrated` 或 `v0.2-prior` 称为「训练模型」。
+- [ ] **真正 AI 模型升级（后续，未开始）**：在监督 MLP 基线与离线回放达标后，再评估需要序列上下文/策略学习或更强表示能力的模型（如时序编码器、轻量 Transformer/TCN、离线策略学习/奖励建模）；必须先证明手机端推理延迟满足 ≤500ms、影子/离线评估可复现且保留现有安全门控与回退，不得直接在线 RL 或无保护接管。
+- [ ] **扩展控制/训练权重前置（未授权）**：扩展到 Tuned/FAS、开启完整输出或使用训练权重前，必须由用户明确要求，先完成离线回放/风险评估并定义可观测触发条件与字段级回退；不得做同版本并行/交错 A/B，优先离线重放与同版本观察。无论何阶段都必须继续拒绝 `vector/frozen/contingency/babel/down/doze/scenemode`、不改 `perf_ceil`。
 
 ### 待办（性能与探针）
 
 - [ ] **网易云 USB 独占切换卡音：同机时间对齐取证**：30216 / SM8550 PHB110 的 activity 拟合在 1117 包见 PlayerActivity n=69,138、P_avg=2.84W，在 1119 包 n=7,130、P_avg=3.28W；40000 有 rhine.music.database（454 个 main 记录，多为 default），但对应日志没有可归因到 USB 独占、切 APP/系统动画或音频 underrun 的事件，不能据包名套用 playback。现有活动/功耗聚合不说明切换时延。复现时同步记录 USB 独占状态、前后台包/activity 与 mode/PID、切换/动画时间、音频 underrun/xrun、帧间隔、CPU/GPU 负载与频率、PSI 和 batt_power_w；用同一设备会话定位音频卡顿对应的调度动作后再最小修正。
 
 - [ ] **高负载卡顿 / 低负载功耗高：建立同机负载-响应证据**：当前拟合仅给候选：40000 / SM8550 小米包 1116 的国服 sgame n=79,314、P_avg=5.45W、big util=.50、f/max=.57，但 FPS 全空；30216 / SM8550 PHB110 包 1119 的国际服 sgame n=6,092、big over=2.5、util=.63、f/max=.81、P_avg=4.20W，是单包性能不足候选，未与掉帧对齐。同一 1119 包 launcher n=42,631（big util=.32、f/max=.33、P_avg=2.08W）及 Pixez n=9,378（P_avg=1.11W）只是不同 activity 的低负载参照，不是同一连续会话，不能证明低负载功耗偏高。仍需在同一设备和版本按时间对齐工作负载、前台 mode、逐核 util/freq 与 governor 决策（up_wait/up/down/hold）、迁移计数及统计窗口、PSI、GPU busy、FPS/帧间隔、温度/thermal cap 与 status.csv batt_power_w；分别确认高负载掉帧是否供给不足，以及低负载功耗是否由过高频/迁移/守护开销造成。不得跨设备/ROM/SoC横比，缺字段先补取证，不用 cpu_dyn_w 作为物理下界，不新增 A/B。
+
 ### 待办（配置 / 文档 / 杂项）
 
 - **批量适配机型的未验证面**：34 个新机型 + `msm8998` 的 `soc.yaml` 与前沿表由 `devimpbin/{batch_ingest,gen_soc_config}.py` 从 `freqbench_tensor` 实测折算生成，**未做真机调优、参数继承根 `feature.yaml` 默认**；生成口径见 `02-convention.md` 的 `soc.yaml` 条。**待办**：真机确认各机型 `[topology]` 与 `cpu_capacity` 实测值是否与折算一致（尤其 legacy 高通 4+4 与 6+2 两类）、确认无机型被误接管（回退 = 从 `CHIRI_SOC_HINTS` 删掉对应片段：不接管 CPU 仅监控，与 `msm8998` 曾经的「暂时下线」同法）。
@@ -256,11 +208,6 @@
       （`reg_volt_lut=0x200`、`LUT_VOLT=GENMASK(11,0)`、×1000）。取证后可反解真实 V(f) 替换本轮的
       曲线折算，并用 `curve_anchor.py --check` 对账。**这是「代际进步是否被正确表达」的唯一硬校验**——
       dpc 绝对值已被归一化抵消，形状只由 V(f) 曲率承载。
-- [ ] **8475 维持默认回退 CLG（2026-10-23 用户决定，非待办）**：`module/config/sm8475/` 无
-      `frontier_policy`、`feature.yaml` 无 `eem_placement` → `soc_frontier_policy()` 返回 None →
-      `energy_model::curve()` 全 None → 日志前缀仍是 `CLG`（非 `CLG-EEM`）。根因：8475 无可信频表
-      （DT 无静态 OPP、无真机 devimp 采集、mainline 无 cape）。若日后要适配，**先解决频表**，再按 8650 同一
-      链路（实测能效曲线 → `curve_anchor.py`）补功耗。
 - [ ] **`devimpbin/batch_ingest.py` 的负净idle 问题**（历史遗留，未修）：616/851 档
       `净idle < 0`，泄漏校正反号、功耗被放大（最差 exynos7880 little 顶档 +0.558 W = 23%）。
       修法 = `idle = max(0.0, idle - base)`，但需连带重跑 batch_ingest → 文档 §3 →
@@ -324,8 +271,6 @@
 - [ ] **`dp ≤ 0 → eff = INF`**（22 簇）会把甜点抬到「功率持平」档，应改为「该档不算收益」。
 - [ ] **Ledger 幻影承诺**（commit 在落盘前、abort 不回滚，`placement.rs:513-516`/`:429-437`）：仅影响一轮内
       后续线程排序且方向保守，暂留；要改须先补「同轮撤销」回归。
-- [ ] **腾讯视频**：本轮判定「不加特调」（样本 81.1 s、详情页非播放页、playback 会丢 touch boost）。
-      待有 ≥10 min 真实播放会话日志再评估。
 
 ### 日志 ERROR 取证与负载源兜底（2026-10-31 落地，待真机复核）
 
@@ -334,8 +279,6 @@
 - [ ] **sm8250 真机复核**：确认 `monitor-cpu-ebpf-unavailable` 出现、CLG 看门狗不再 release、status.csv CPU 列有值。
 - [ ] **sched 迁移参数缺失降级**：`sched_migration_cost_ns`/`sched_nr_migrate` 在零售 GKI 不存在
       （CONFIG_SCHED_DEBUG=n，节点只在 debugfs），每次 boot 刷 38 条 WARN。应探测一次、缺失即静默并标不可用。
-- [ ] **3 条 FAS 单测需桩**：`activate_*`/`repeated_activate_*`/`same_package_pid_*` 依赖编译期白名单里的
-      `game`（实际不存在）+ 真机 sysfs，宿主机恒红；应注入白名单/policy loader 或 `#[ignore]`。
 
 ### 清理与回退（2026-10-31 三条改动后遗留）
 
@@ -412,9 +355,7 @@
 
 > 代码 `src/pgo.rs`（事件驱动、零轮询）；配置 `pgo_sampling`（WebUI「PGO 采样」，描述「启用 PGO 采样」；默认开，保存即热插拔，无需重启）；报告 `.dsh/docs/2026-11-22-PGO采样落地与离线换算.md`（设计）与 `.dsh/docs/2026-11-22-PGO采样数据分析.md`（2026-11-22 真机 9 轮实测）。
 
-- [ ] **四包 PGO 采样基线（2026-12-10 已盘）**：四个外层包按 manifest 去重共 424 轮，全部 `tier=2 / freq=1000 / exe=6134696:1795344756`，累计墙钟约 14.2 h、原始样本约 915.0 MiB；各包分别为 1127 107 轮/296.1 MB、1129 56 轮/150.5 MB、1202 120 轮/213.1 MB、1210 141 轮/299.8 MB。快照中另有两条未登记半截样本（1210 的 1207-010040/1207-115102），已由归档前封存修正处理；旧样本没有 `fg=` 且带 `--no-inherit` 缺失，离线汇总会拒绝进入正式路径。
 - [ ] **真机验收采样开销（部分已验）**：9 轮 ×61 s 实测 9845 样本 / `lost=0` / 累计 CPU 49.2 s（单核 9.0%）；`logs/pgo` 7.06 MB 经 zstd 后整包日志仅 1.24 MB ⇒ 采样与归档代价可忽略。仍未验：采样时段 `batt_power_w` 与 main tick 间隔长尾；关闭开关（WebUI 保存）后 3 s 内采样进程退出且半截 `perf.data` 被删除。注：上述 9 轮数据是 200 Hz / 60 s 旧参数下的；新参数（1000 Hz / 120 s / 64 MiB）需重新验收一次，尤其是 1210 两处采样中断留下的临时文件。
-- [ ] **采样暴露的三个非编译热点（需拍板）**：① `src/monitor/cpu_monitor.rs:62-64,172` 每秒遍历所有进程所有线程的 `/proc/<pid>/task/<tid>/stat`，占 chiri 自身 CPU **10.8%**（`do_task_stat` 428 + `thread_group_cputime` 324 + `next_tid` + `proc_task_readdir`）；② 唤醒/调度占 **25.3%**（`aff_sample_0..3` + `cpu_monitor` + `fps_probe` + `activity-sample` 各自定时唤醒，`finish_task_switch` 767 + `__schedule` 532）；③ `dumpsys` 子进程占 **6.4%**（每次 activity/window 探测 fork+exec 一次）。三项均属改采样/探测语义，与 `04-hard-lessons.md:38`「热路径值缓存」不同，但需先定口径再动。**2026-11-22 更新**：`schema=latency/1` 取证埋点已落地，三项正式转入本文件「调度时延 / 抖动」小节作为下版本待改项（含判据），不再在此重复裁决。
 
 ### 构建 / 打包（2026-11-22 审计，遗留验证）
 

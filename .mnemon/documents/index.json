@@ -469,6 +469,77 @@
       "contentHash": "862359ed7a0afb23ddb374373295827b77c3e9fbe24cac8fdad50c3524271d38",
       "sizeBytes": 4025,
       "memoryBodyIds": []
+    },
+    {
+      "id": "bafee567-bb7f-42a9-8d55-22f6820f01bd",
+      "title": "ChiRi 慢速 AI 调度辅助层（2026-12-21 收口）",
+      "description": "schema 2 45→8→7 人工先验 MLP、500ms/1s/5s 节拍、内部总闸与 CLG/Tuned/FAS/EEM 接线；默认影子控制关闭，真机与训练待办",
+      "status": "active",
+      "filename": "chiri-ai-scheduler-2026-12-21-bafee567.md",
+      "relativePath": "documents/active/chiri-ai-scheduler-2026-12-21-bafee567.md",
+      "sourcePaths": [
+        "src/chiri/ai.rs",
+        "module/config/normal/ai.yaml",
+        "module/config/normal/ai_model.yaml",
+        "src/chiri/mod.rs",
+        "src/chiri/cpu_load_governor.rs",
+        "src/chiri/tuned.rs",
+        "src/chiri/fas_manager.rs",
+        "src/scheduler/fas/controller.rs",
+        "src/scheduler/fas/frame_pipeline.rs",
+        "src/chiri/affinity.rs",
+        "src/logger.rs",
+        "agentsdocs/02-convention.md",
+        "agentsdocs/03-chiri.md",
+        "agentsdocs/04-hard-lessons.md",
+        "agentsdocs/05-maint.md",
+        "agentsdocs/07-todos.md",
+        ".dsh/docs/2026-12-21-AI慢速调度辅助层.md"
+      ],
+      "sessionIds": [
+        "session-01a291d6-f21e-7492-ac95-73f288593217"
+      ],
+      "createdAt": "2026-12-20T18:24:04.028Z",
+      "updatedAt": "2026-12-20T18:24:04.028Z",
+      "lastAccessedAt": "2026-12-20T18:24:04.028Z",
+      "revision": 1,
+      "contentHash": "46d91936b1af2bb2b28128ac07aedd16f1c82577aba90e00c743eedba1ee16a5",
+      "sizeBytes": 4275,
+      "memoryBodyIds": []
+    },
+    {
+      "id": "8053e1f4-ce0f-4abb-a9c6-b9fef6d2f50e",
+      "title": "ChiRi AI 控制语义加固与影子日志复核（2026-12-22）",
+      "description": "AI EEM 特征改读配置基线防自反馈；EEM 偏置在释放/模式切换/控制门关闭时清零；AI 配置纳入 build.rs 必需清单与 xtask BIN_ONLY；43,226 条影子日志离线核对结果与后续真机/训练边界",
+      "status": "active",
+      "filename": "chiri-ai-control-semantics-2026-12-22-8053e1f4.md",
+      "relativePath": "documents/active/chiri-ai-control-semantics-2026-12-22-8053e1f4.md",
+      "sourcePaths": [
+        "src/chiri/ai.rs",
+        "src/chiri/affinity.rs",
+        "src/chiri/mod.rs",
+        "build.rs",
+        "xtask/src/main.rs",
+        "module/config/normal/ai.yaml",
+        "module/config/normal/ai_model.yaml",
+        "agentsdocs/02-convention.md",
+        "agentsdocs/03-chiri.md",
+        "agentsdocs/04-hard-lessons.md",
+        "agentsdocs/05-maint.md",
+        "agentsdocs/07-todos.md",
+        ".dsh/docs/2026-12-22-AI控制语义加固.md",
+        ".dsh/docs/2026-12-22-logd_1222-011534-分析.md"
+      ],
+      "sessionIds": [
+        "session-01a291d6-f21e-7492-ac95-73f288593217"
+      ],
+      "createdAt": "2026-12-22T02:13:07.785Z",
+      "updatedAt": "2026-12-22T02:13:07.785Z",
+      "lastAccessedAt": "2026-12-22T02:13:07.785Z",
+      "revision": 1,
+      "contentHash": "5e25bf9f0aedfa3756369a63027448ec9cb66597d7d41590365e1bdb9db32afb",
+      "sizeBytes": 3351,
+      "memoryBodyIds": []
     }
   ]
 }

@@ -1116,6 +1116,9 @@ pub struct AffinityManager {
     eem_placement: bool,
     /// [eem] 相对成本改善阈值（0..1）
     eem_hysteresis: f32,
+    /// [ai] 配置层原始 EEM 滞回（每次 apply 刷新）与 AI 偏置（默认 0，仅控制总闸打开时写入）
+    eem_hysteresis_base: f32,
+    ai_eem_hysteresis_delta: f32,
     /// [eem] 参与门槛（util%）
     eem_min_util_pct: f32,
     /// [eem] 各 CPU 容量（真机 cpu_capacity 优先，缺则 soc.yaml [capacity]）：进程内一次解析
@@ -1176,6 +1179,8 @@ impl AffinityManager {
             eem: placement::Engine::new(),
             eem_placement: false,
             eem_hysteresis: energy_model::SWITCH_HYSTERESIS,
+            eem_hysteresis_base: energy_model::SWITCH_HYSTERESIS,
+            ai_eem_hysteresis_delta: 0.0,
             eem_min_util_pct: 8.0,
             core_caps: Vec::new(),
             narrow_pid: HashMap::new(),
@@ -1251,7 +1256,14 @@ impl AffinityManager {
             self.eem_release_all();
         }
         self.eem_placement = want_eem;
-        self.eem_hysteresis = cfg.eem_hysteresis;
+        self.eem_hysteresis_base = cfg.eem_hysteresis;
+        if want_eem {
+            self.eem_hysteresis =
+                (cfg.eem_hysteresis + self.ai_eem_hysteresis_delta).clamp(0.0, 1.0);
+        } else {
+            // EEM 未接管时 AI 偏置不参与计算，也不得留到下一次重新开启 EEM 后突然生效。
+            self.clear_ai_eem_hysteresis_delta();
+        }
         self.eem_min_util_pct = cfg.eem_min_util_pct;
 
         let ranges = crate::common::chiri_core_ranges();
@@ -3597,6 +3609,40 @@ impl AffinityManager {
         self.applied_kind != KIND_NONE || self.lab_static_mode.is_some()
     }
 
+    /// EEM 是否处于可接管状态（配置开关与能量模型可用性同时成立）
+    pub fn eem_active(&self) -> bool {
+        self.eem_placement
+    }
+
+    /// [ai] 下发 EEM 迁移滞回偏置（默认 0；仅控制总闸打开时调用）：只影响跨簇候选切换的保守程度，
+    /// 钳在 ±0.10 内；下一次 apply 会以「配置原值 + 偏置」重算，不会累积。
+    pub fn set_ai_eem_hysteresis_delta(&mut self, delta: f32) {
+        let next = if delta.is_finite() {
+            delta.clamp(-0.10, 0.10)
+        } else {
+            0.0
+        };
+        if self.ai_eem_hysteresis_delta == next {
+            return;
+        }
+        self.ai_eem_hysteresis_delta = next;
+        self.eem_hysteresis =
+            (self.eem_hysteresis_base + self.ai_eem_hysteresis_delta).clamp(0.0, 1.0);
+    }
+
+    /// 当前生效的 EEM 滞回（含 AI 偏置；默认与配置值相同）
+    #[cfg(test)]
+    pub fn effective_eem_hysteresis(&self) -> f32 {
+        self.eem_hysteresis
+    }
+
+    /// [ai] 清零 EEM AI 偏置并恢复配置基线：release、模式切换、控制门关闭时调用，
+    /// 防止旧偏置跨会话残留；AI 特征输入应另取配置基线（`eem_hysteresis_base`），不得读 effective。
+    pub fn clear_ai_eem_hysteresis_delta(&mut self) {
+        self.ai_eem_hysteresis_delta = 0.0;
+        self.eem_hysteresis = self.eem_hysteresis_base.clamp(0.0, 1.0);
+    }
+
     pub fn release(&mut self) {
         self.release_impl("release");
     }
@@ -3614,6 +3660,7 @@ impl AffinityManager {
     /// 释放（reason 按场景区分：常规收尾 "release"、总闸关闭 "disabled"），各恢复动作的帧由 write_cpuset_paths_items / restore_* /
     /// cleanup_thread 自落，这里补一条act=bind_release 汇总帧（result = 各线程恢复写入的首个失败 errno，全成功 ok）
     fn release_impl(&mut self, reason: &str) {
+        self.clear_ai_eem_hysteresis_delta();
         let tids: Vec<i32> = self.threads.keys().copied().collect();
         let err = self.cleanup_threads(&tids, reason);
         if let Some(snap) = self.snapshot.take() {
@@ -3743,6 +3790,37 @@ mod tests {
         mgr.bitwidth_aware = true;
         mgr.aarch32_clusters = vec!["little".to_string()];
         mgr
+    }
+
+    #[test]
+    fn ai_eem_hysteresis_keeps_baseline_and_clears_on_release() {
+        let mut mgr = eem_test_manager();
+        mgr.eem_hysteresis_base = 0.15;
+        mgr.eem_hysteresis = 0.15;
+        assert!((mgr.eem_hysteresis_base - 0.15).abs() < 1e-6);
+
+        mgr.set_ai_eem_hysteresis_delta(0.05);
+        assert!((mgr.effective_eem_hysteresis() - 0.20).abs() < 1e-6);
+        // AI 特征输入读配置基线，不能被自己上一拍的偏置污染。
+        assert!((mgr.eem_hysteresis_base - 0.15).abs() < 1e-6);
+
+        mgr.release();
+        assert_eq!(mgr.ai_eem_hysteresis_delta, 0.0);
+        assert!((mgr.effective_eem_hysteresis() - 0.15).abs() < 1e-6);
+        assert!((mgr.eem_hysteresis_base - 0.15).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ai_eem_hysteresis_clear_restores_configured_baseline() {
+        let mut mgr = eem_test_manager();
+        mgr.eem_hysteresis_base = 0.20;
+        mgr.eem_hysteresis = 0.20;
+        mgr.set_ai_eem_hysteresis_delta(-0.10);
+        assert!((mgr.effective_eem_hysteresis() - 0.10).abs() < 1e-6);
+
+        mgr.clear_ai_eem_hysteresis_delta();
+        assert_eq!(mgr.ai_eem_hysteresis_delta, 0.0);
+        assert!((mgr.effective_eem_hysteresis() - 0.20).abs() < 1e-6);
     }
 
     /// P1 EEM 回执：真实预提交后，ELF32/AArch32 预检拒绝必须回滚 Entry + 累加 fail_streak，
@@ -3966,6 +4044,36 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn sample_one_tid_reads_thread_starttime_not_group_starttime() {
+        fn boot_ticks() -> u64 {
+            let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+            assert!(hz > 0, "invalid USER_HZ");
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+            assert_eq!(rc, 0, "clock_gettime(CLOCK_BOOTTIME) failed");
+            let sec = u64::try_from(ts.tv_sec).expect("non-negative boot time");
+            let nsec = u64::try_from(ts.tv_nsec).expect("non-negative nanoseconds");
+            sec.saturating_mul(hz as u64)
+                .saturating_add(nsec.saturating_mul(hz as u64) / 1_000_000_000)
+        }
+
+        let proc_stat = std::fs::read_to_string("/proc/self/stat").expect("self stat");
+        let group_starttime = parse_thread_stat_bytes(proc_stat.as_bytes())
+            .and_then(|sample| sample.starttime)
+            .expect("group starttime");
+        // Linux starttime 以 USER_HZ 为粒度；若主进程与测试线程落在同一 jiffy，二者合法相等。
+        // 先等启动时钟严格越过主进程起始 tick，再创建 worker，消除该时间片竞态。
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while boot_ticks() <= group_starttime {
+            assert!(
+                Instant::now() < deadline,
+                "boot clock did not leave start tick"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
         let (tx, rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
             let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
@@ -3973,15 +4081,17 @@ mod tests {
             std::thread::park();
         });
         let tid = rx.recv().expect("receive tid");
-        std::thread::sleep(Duration::from_millis(20));
 
         let sample = sample_one_tid(tid).expect("worker thread stat");
-        let proc_stat = std::fs::read_to_string("/proc/self/stat").expect("self stat");
-        let group_starttime =
-            parse_thread_stat_bytes(proc_stat.as_bytes()).and_then(|sample| sample.starttime);
+        let worker_stat =
+            std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).expect("worker stat");
+        let worker_starttime = parse_thread_stat_bytes(worker_stat.as_bytes())
+            .and_then(|sample| sample.starttime)
+            .expect("worker starttime");
 
-        assert!(sample.starttime.is_some());
-        assert_ne!(sample.starttime, group_starttime);
+        assert!(worker_starttime > group_starttime);
+        assert_eq!(sample.starttime, Some(worker_starttime));
+        assert_ne!(sample.starttime, Some(group_starttime));
         handle.thread().unpark();
         handle.join().expect("join worker thread");
     }

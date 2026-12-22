@@ -838,7 +838,7 @@ fn local_hms(_epoch: i64) -> Option<(u32, u32, u32)> {
     None
 }
 
-// 开发诊断日志：devimp/ 下 main_<包名>_<MMDD-HHmmss>.log 与 aff_<MMDD-HHmmss>.log，供离线按核分析
+// 开发诊断日志：devimp/ 下 main_<包名>_<MMDD-HHmmss>.log / aff_<MMDD-HHmmss>.log / selfcost_ / ai_<MMDD-HHmmss>.log
 // 不预建空目录，由 main_open / aff_open 惰性 create_dir_all；单文件 128MB 触顶换新，总开关 DIAG_ACTIVE 按 meta.dev_record 同步
 // main_ 45 列：tick（决策签名变化才写 + 2s 心跳）/ snap（1s 环境）/ event（状态变化），末列 activity 为前台 Activity 查表键
 
@@ -1313,7 +1313,7 @@ fn main_check(w: &mut MainWriter) -> bool {
     rotated
 }
 
-/// 容量清理：仅保留最近 DEVIMP_KEEP_FILES 份诊断文件（`main_*.log` / `aff_*.log` / `selfcost_*.log` 三种前缀合并计数），从旧到新删除；`current` 为当前活跃文件名，不参与清理
+/// 容量清理：仅保留最近 DEVIMP_KEEP_FILES 份诊断文件（`main_*.log` / `aff_*.log` / `selfcost_*.log` / `ai_*.log` 四种前缀合并计数），从旧到新删除；`current` 为当前活跃文件名，不参与清理
 /// 旧 `devimp_*.log` 不在过滤前缀内（不迁移，随启动归档自然过期淘汰），文件名含包名段，字典序不再等于时间序，因此按文件 mtime 排序
 fn diag_prune(current: Option<&str>) {
     let dir = common::get_module_root().join(DEVIMP_DIR_REL);
@@ -1324,7 +1324,8 @@ fn diag_prune(current: Option<&str>) {
                     let name = e.file_name().to_string_lossy().into_owned();
                     if !(name.starts_with("main_")
                         || name.starts_with("aff_")
-                        || name.starts_with("selfcost_"))
+                        || name.starts_with("selfcost_")
+                        || name.starts_with("ai_"))
                         || !name.ends_with(".log")
                     {
                         return None;
@@ -2190,6 +2191,144 @@ pub fn selfcost_close() {
     w.since_check = 0;
 }
 
+// [ai_writer]
+/// AI 决策观测写入器：devimp/ai_<MMDD-HHmmss>.log（JSONL：完整输入快照 + 特征 + 原始输出 + 受限建议 + gate 状态）。
+/// 与 main_/aff_/selfcost_ 同住 devimp/，独立锁；只在 `diag_active()` 开启时写，关闭态不建目录、不留痕。
+struct AiWriter {
+    file: Option<fs::File>,
+    cur_name: Option<String>,
+    since_check: u64,
+}
+
+static AI_WRITER: Mutex<AiWriter> = Mutex::new(AiWriter {
+    file: None,
+    cur_name: None,
+    since_check: 0,
+});
+
+fn ai_new_name() -> String {
+    format!("ai_{}.log", filename_ts())
+}
+
+/// 打开（或重建）AI 观测文件：create+append；新文件先写一行 schema 头（传入 header），同秒重开以 -N 去重。
+fn ai_open(w: &mut AiWriter, header: &str) -> Option<fs::File> {
+    let dir = common::get_module_root().join(DEVIMP_DIR_REL);
+    // devimp/ 目录的唯一创建者（含启动期）：同 main_open，仅在 diag_active() 门控的写入路径上被调用
+    let _ = fs::create_dir_all(&dir);
+    let name = match w.cur_name.clone() {
+        Some(n) => n,
+        None => {
+            let base = ai_new_name();
+            let stem = base.strip_suffix(".log").unwrap_or(&base);
+            let mut name = base.clone();
+            let mut found = false;
+            for n in 1..100u32 {
+                let candidate = if n == 1 {
+                    base.clone()
+                } else {
+                    format!("{stem}-{n}.log")
+                };
+                if !dir.join(&candidate).exists() {
+                    name = candidate;
+                    found = true;
+                    break;
+                }
+                name = candidate;
+            }
+            if !found {
+                name = format!("{stem}-{}.log", std::process::id());
+            }
+            w.cur_name = Some(name.clone());
+            name
+        }
+    };
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(&name))
+        .ok()?;
+    if f.metadata().map(|m| m.len()).unwrap_or(1) == 0 && !header.is_empty() {
+        let _ = f
+            .write_all(header.as_bytes())
+            .and_then(|_| f.write_all(b"\n"));
+    }
+    Some(f)
+}
+
+/// 巡检：触顶换新、被删自愈；换新后触发容量清理。
+fn ai_check(w: &mut AiWriter, header: &str) -> bool {
+    let mut rotated = false;
+    if let Some(name) = w.cur_name.clone() {
+        let path = common::get_module_root().join(DEVIMP_DIR_REL).join(&name);
+        match fs::metadata(&path) {
+            Ok(m) if m.len() >= DEVIMP_MAX_BYTES => {
+                w.file = None;
+                w.cur_name = None;
+                rotated = true;
+            }
+            Ok(_) => {}
+            Err(_) => w.file = None,
+        }
+    }
+    if w.file.is_none() {
+        w.file = ai_open(w, header);
+        if rotated {
+            diag_prune(w.cur_name.as_deref());
+        }
+    }
+    rotated
+}
+
+/// 追加一条 AI 观测 JSONL 到 `devimp/ai_<会话时间戳>.log`：仅 `diag_active()` 时写，失败自愈重开一次；返回是否写成功
+pub fn ai_log_line(header: &str, line: &str) -> bool {
+    if !diag_active() {
+        return false;
+    }
+    let (rotated, ok, len) = {
+        let mut w = AI_WRITER.lock().unwrap_or_else(|p| p.into_inner());
+        if w.file.is_none() {
+            w.file = ai_open(&mut w, header);
+        }
+        let mut ok = match w.file.as_mut() {
+            Some(f) => f
+                .write_all(line.as_bytes())
+                .and_then(|_| f.write_all(b"\n"))
+                .is_ok(),
+            None => false,
+        };
+        if !ok {
+            w.file = ai_open(&mut w, header);
+            if let Some(f) = w.file.as_mut() {
+                ok = f
+                    .write_all(line.as_bytes())
+                    .and_then(|_| f.write_all(b"\n"))
+                    .is_ok();
+            }
+        }
+        w.since_check += 1;
+        let rotated = if w.since_check >= DEVIMP_CHECK_EVERY {
+            w.since_check = 0;
+            ai_check(&mut w, header)
+        } else {
+            false
+        };
+        (rotated, ok, line.len())
+    };
+    if rotated {
+        enforce_dir_limits(&common::get_module_root());
+    }
+    note_write(&DEVIMP_BYTES_WRITTEN, "devimp/", len as u64 + 1);
+    ok
+}
+
+/// 关闭当前 AI 观测文件句柄（dev_record 关闭/会话结束时调用，避免预算清理把旧句柄当活跃文件）
+pub fn ai_close() {
+    let mut w = AI_WRITER.lock().unwrap_or_else(|p| p.into_inner());
+    w.file = None;
+    w.cur_name = None;
+    w.since_check = 0;
+}
+
 // [archive] 启动归档：logs/ → logd/<ts>.tar.zst、devimp/ → logd/devimp_<ts>.tar.zst，子线程串行打包
 // 先原子 rename 成 ziped_<ts> 临时目录并复制回 watchdog.pid，再用 pack.sh 打 tar + 内置 zstd 压缩，失败写 ARCHIVE_FAILED.txt
 
@@ -2495,9 +2634,9 @@ fn enforce_dir_limits(root: &Path) {
     );
 }
 
-/// 三个诊断写入器的当前活跃文件名（三把 WRITER 锁顺序短取、不嵌套——锁序约定；仅在未持任何写入器锁的上下文调用）
+/// 四个诊断写入器的当前活跃文件名（四把 WRITER 锁顺序短取、不嵌套——锁序约定；仅在未持任何写入器锁的上下文调用）
 fn active_diag_names() -> Vec<String> {
-    let mut out = Vec::with_capacity(3);
+    let mut out = Vec::with_capacity(4);
     if let Ok(w) = MAIN_WRITER.lock() {
         if let Some(n) = &w.cur_name {
             out.push(n.clone());
@@ -2509,6 +2648,11 @@ fn active_diag_names() -> Vec<String> {
         }
     }
     if let Ok(w) = SELFCOST_WRITER.lock() {
+        if let Some(n) = &w.cur_name {
+            out.push(n.clone());
+        }
+    }
+    if let Ok(w) = AI_WRITER.lock() {
         if let Some(n) = &w.cur_name {
             out.push(n.clone());
         }

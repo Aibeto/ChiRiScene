@@ -493,6 +493,19 @@ impl FasManager {
         self.instance.as_ref()?.controller.current_fps()
     }
 
+    /// [ai] 只读快照：供 AI 特征与影子日志使用，不推进引擎状态；无活跃实例返回 None。
+    pub fn ai_snapshot(&self) -> Option<crate::chiri::ai::FasAiSnapshot> {
+        self.instance.as_ref().map(|i| i.controller.ai_snapshot())
+    }
+
+    /// [ai] 下发 FAS 受限偏置（仅影响有效 perf floor / 温度保护阈值）；仅控制总闸打开时由 scheduler 调用。
+    pub fn set_ai_bias(&mut self, bias: crate::chiri::ai::FasAiBias) {
+        if let Some(inst) = self.instance.as_mut() {
+            inst.controller
+                .set_ai_bias(bias.perf_floor_delta, bias.temp_threshold_delta_c as f64);
+        }
+    }
+
     // [helpers]
     /// 每 FAS_TEMP_REFRESH 读一次温度源（按全局预识别刻度换算为 ℃），缓存 last_temp 并喂给引擎内部限温逻辑（core_temp_threshold=0 时引擎侧无效，此处照常喂）
     fn refresh_temperature(&mut self) {
@@ -724,5 +737,88 @@ mod tests {
         assert!(replaced.generation > first.generation);
         assert!(manager.focus_generation() > first_focus_generation);
         assert_eq!(manager.active_pid(), Some(replacement));
+    }
+
+    #[test]
+    fn ai_control_wiring_applies_only_when_gate_enabled() {
+        let model_yaml = crate::common::embedded_config_file("normal/ai_model.yaml").unwrap();
+        let base_yaml = crate::common::embedded_config_file("normal/ai.yaml").unwrap();
+        let disabled_yaml = base_yaml.replace("control_enabled: true", "control_enabled: false");
+        let enabled_fas_yaml = base_yaml.replace("    fas: false", "    fas: true");
+        let disabled_rt = crate::chiri::ai::AiRuntime::from_sources(&disabled_yaml, model_yaml)
+            .expect("disabled runtime");
+        let clg_eem_only_rt = crate::chiri::ai::AiRuntime::from_sources(base_yaml, model_yaml)
+            .expect("CLG-EEM pilot runtime");
+        let enabled_fas_rt =
+            crate::chiri::ai::AiRuntime::from_sources(&enabled_fas_yaml, model_yaml)
+                .expect("FAS-enabled runtime");
+        let proposal = crate::chiri::ai::AiProposal {
+            fas_perf_floor_delta: 0.05,
+            fas_temp_threshold_delta_c: 2.0,
+            ..Default::default()
+        };
+
+        let mut manager = active_manager();
+        manager
+            .instance
+            .as_mut()
+            .unwrap()
+            .controller
+            .set_temp_threshold(45.0);
+        let before = manager.ai_snapshot().unwrap();
+
+        let cpu = crate::chiri::cpu_load_governor::CpuLoadGovernor::new();
+        let mut tuned = crate::chiri::tuned::TunedGovernor::new(
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            Arc::new(FasSignal::new(false)),
+        );
+        let mut affinity = crate::chiri::affinity::AffinityManager::new(Arc::new(
+            crate::utils::SysPathExist::new(),
+        ));
+
+        assert!(!crate::chiri::ai::apply_proposal_if_enabled(
+            &disabled_rt,
+            &proposal,
+            false,
+            true,
+            "fas",
+            &cpu,
+            &mut tuned,
+            &mut manager,
+            &mut affinity,
+        ));
+        let unchanged = manager.ai_snapshot().unwrap();
+        assert!((unchanged.perf_floor - before.perf_floor).abs() < 1e-6);
+        assert!((unchanged.temp_threshold_c - 45.0).abs() < 1e-6);
+
+        assert!(!crate::chiri::ai::apply_proposal_if_enabled(
+            &clg_eem_only_rt,
+            &proposal,
+            false,
+            true,
+            "fas",
+            &cpu,
+            &mut tuned,
+            &mut manager,
+            &mut affinity,
+        ));
+        let unchanged_fas = manager.ai_snapshot().unwrap();
+        assert!((unchanged_fas.perf_floor - before.perf_floor).abs() < 1e-6);
+        assert!((unchanged_fas.temp_threshold_c - 45.0).abs() < 1e-6);
+
+        assert!(crate::chiri::ai::apply_proposal_if_enabled(
+            &enabled_fas_rt,
+            &proposal,
+            false,
+            true,
+            "fas",
+            &cpu,
+            &mut tuned,
+            &mut manager,
+            &mut affinity,
+        ));
+        let applied = manager.ai_snapshot().unwrap();
+        assert!((applied.perf_floor - before.perf_floor - 0.05).abs() < 1e-5);
+        assert!((applied.temp_threshold_c - 47.0).abs() < 1e-6);
     }
 }

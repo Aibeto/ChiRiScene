@@ -174,6 +174,7 @@ fn eval_thermal_cap(temp_c: f32, current: f32, l: &ThermalLadder) -> f32 {
     }
 }
 
+pub mod ai;
 pub mod config;
 pub mod scheduler;
 // FAS（帧感知调度）：引擎位于 crate::scheduler::fas（算法层），ChiRi 侧由 fas_manager 提供多实例生命周期管理
@@ -2291,6 +2292,10 @@ fn apply_affinity_and_corectl(
     core_utils: &[f32],
     scene_mode_active: bool,
 ) {
+    // 控制门在息屏或禁控模式下关闭时，EEM 旧 AI 偏置不得继续带入下一会话。
+    if !screen_on || !crate::chiri::ai::mode_allows_ai_control(mode) {
+        affinity.clear_ai_eem_hysteresis_delta();
+    }
     // 实验室静态分组模式（contingency/babel）：停线程迁移、按模式写组级 cpus；governor/GPU 由调用方 sync（sync_lab_governor_gpu）
     // 周期重入即纠偏（框架写回的 top-app/foreground 会被重写），core_ctl 交回系统（NONE）
     if mode == "contingency" || mode == "babel" {
@@ -2973,6 +2978,14 @@ pub fn start_scheduler_thread(
             // 温度滤波：MTK soc_max 跳变极大，不滤波会让热保护 cap 周期性 bang-bang 震荡
             let mut batt_filter = TempFilter::new(-10.0, 70.0, 10.0, 1.0);
             let mut cpu_filter = TempFilter::new(5.0, 110.0, 12.0, 3.0);
+            // [ai] 慢速 AI 调度辅助层：按决策节拍复用遥测/负载缓存，不新建线程；总闸由 ai.yaml 决定
+            // （代码缺省关闭，当前测试版按用户授权仅开启 CLG-EEM 受限控制观察）
+            let mut ai_runtime = crate::chiri::ai::AiRuntime::new();
+            // [ai] 偏好偏移预留接口：后续外部策略/UI 接入时在事件分支调用
+            // ai_runtime.set_preference_offset(-4..=4)；当前取 normal/ai.yaml 默认 0（与旧行为一致）。
+            // [ai] 最近一次充放电状态（status 节点权威值，1s 块刷新，AI 500ms/1s 周期复用，避免额外 IO）
+            let mut last_charge_state = String::from("unknown");
+            let mut last_ai_decision = Instant::now();
             // panic 自愈：panic 被捕获后清理到安全态并重新进入事件循环（退避 + 连续崩溃上限），仅 channel 关闭才正常退出
             // [evt_loop]
             let mut ipc_restart_count: u32 = 0;
@@ -3296,6 +3309,7 @@ pub fn start_scheduler_thread(
                     }
                     // 充放电状态：1s 一次读 status 节点（电流符号厂商方向不一，不可靠）
                     let charge_state = read_battery_charge_state();
+                    last_charge_state = charge_state.clone();
                     // fps 列：仅 FAS 激活时取活跃实例窗口均值，其余为 None → 写 "-"
                     let fas_fps = fas_mgr.current_fps();
                     // screen_prop 列：debug.tracing.screen_state 原始值，1s 轮询读取（缺失为 "-"）
@@ -3522,6 +3536,7 @@ pub fn start_scheduler_thread(
                             fas_mgr.deactivate_all();
                             fas_affinity_hook(&mut affinity_mgr, &mut corectl_mgr, false, 0);
                             *mode_clone.lock().unwrap() = "default".to_string();
+                            affinity_mgr.clear_ai_eem_hysteresis_delta();
                             crate::logger::set_diag_mode("default");
                             mode_file.write("default");
                             if !cpu_governor.is_active()
@@ -3547,6 +3562,7 @@ pub fn start_scheduler_thread(
                         confirmed_window_focus = None;
                         if let Some(mode) = pending_mode_after_fas.take() {
                             *mode_clone.lock().unwrap() = mode.clone();
+                            affinity_mgr.clear_ai_eem_hysteresis_delta();
                             crate::logger::set_diag_mode(&mode);
                             mode_file.write(&mode);
                             // governor/GPU：目标若是 contingency/babel 则接管，否则恢复
@@ -3605,6 +3621,7 @@ pub fn start_scheduler_thread(
                         fas_mgr.deactivate_all();
                         fas_affinity_hook(&mut affinity_mgr, &mut corectl_mgr, false, 0);
                         *mode_clone.lock().unwrap() = "default".to_string();
+                        affinity_mgr.clear_ai_eem_hysteresis_delta();
                         crate::logger::set_diag_mode("default");
                         mode_file.write("default");
                         log::warn!("{}", t("scheduler-fas-switch-off"));
@@ -3666,6 +3683,7 @@ pub fn start_scheduler_thread(
                                                 pending_mode_after_fas = None;
                                                 fas_mgr.set_frame_feedback_enabled(is_screen_on);
                                                 *mode_clone.lock().unwrap() = "fas".to_string();
+                                                affinity_mgr.clear_ai_eem_hysteresis_delta();
                                                 crate::logger::set_diag_mode("fas");
                                                 mode_file.write("fas");
                                                 fas_affinity_hook(&mut affinity_mgr, &mut corectl_mgr, true,
@@ -3723,6 +3741,7 @@ pub fn start_scheduler_thread(
                                         pending_mode_after_fas = None;
                                         fas_mgr.set_frame_feedback_enabled(is_screen_on);
                                         *mode_clone.lock().unwrap() = "fas".to_string();
+                                        affinity_mgr.clear_ai_eem_hysteresis_delta();
                                         crate::logger::set_diag_mode("fas");
                                         mode_file.write("fas");
                                         fas_affinity_hook(&mut affinity_mgr, &mut corectl_mgr, true,
@@ -3847,6 +3866,111 @@ pub fn start_scheduler_thread(
                 // 停摆期显式断开不碰任何节点，防将来给 FastLock 加的开关绕过 tick 内部的 is_active 早退
                 let fast_next = if halted { None } else { fast_lock.tick() };
 
+                // [ai] 慢速 AI 调度辅助层：按决策节拍运行（控制能力亮屏 500ms / 影子 1s / 息屏 5s）；
+                // 复用最新遥测、逐核负载、热保护与 FAS 缓存，不新建线程、不增加采样节点。
+                // 控制总闸与目标白名单由 AiRuntime 内部按 ai.yaml/当前 active 消费者决定（缺省全关）；
+                // 当前测试版仅 CLG-EEM 受限控制观察，dev_record 开启时写 devimp/ai_*.log。
+                let now_ai = Instant::now();
+                let ai_interval = ai_runtime.decision_interval(is_screen_on);
+                if ai_runtime.active() && now_ai.saturating_duration_since(last_ai_decision) >= ai_interval {
+                    last_ai_decision = now_ai;
+                    let activity_override =
+                        crate::monitor::app_detect::current_activity_params();
+                    let ai_mode = mode_clone.lock().unwrap().clone();
+                    let ai_cfg = {
+                        let cfg = config_clone.read().unwrap();
+                        (
+                            crate::chiri::ai::AiModeParams::from_config(
+                                &cfg,
+                                &ai_mode,
+                                activity_override.as_deref(),
+                            ),
+                            crate::chiri::energy_model::available(),
+                            cfg.affinity.eem_placement,
+                            // 模型输入只读配置基线，不读含 AI 偏置的 effective，避免控制开启后自反馈。
+                            cfg.affinity.eem_hysteresis,
+                            cfg.affinity.eem_min_util_pct,
+                        )
+                    };
+                    let (
+                        mode_params,
+                        eem_available,
+                        eem_placement,
+                        eem_hysteresis,
+                        eem_min_util_pct,
+                    ) = ai_cfg;
+                    let tm = crate::monitor::telemetry::telemetry();
+                    let (batt_voltage, batt_current, batt_power) = tm.batt_sample();
+                    let ai_input = crate::chiri::ai::AiInputSnapshot {
+                        mode: ai_mode.clone(),
+                        package: crate::monitor::app_detect::get_current_package(),
+                        foreground_pid: crate::monitor::app_detect::get_current_pid(),
+                        screen_on: is_screen_on,
+                        halted,
+                        charge_state: last_charge_state.clone(),
+                        batt_temp_c: last_batt_temp,
+                        cpu_temp_c: last_cpu_temp,
+                        thermal_cap: thermal_cap_current,
+                        thermal_free_above: thermal_free_current,
+                        psi_cpu: tm.psi_cpu_some(),
+                        psi_io: tm.psi_io_some(),
+                        psi_mem: tm.psi_mem_some(),
+                        gpu_busy: tm.gpu_busy(),
+                        batt_voltage_v: batt_voltage,
+                        batt_current_a: batt_current,
+                        batt_power_w: batt_power,
+                        wakeups: last_bpf_stats.0,
+                        migrations: last_bpf_stats.1,
+                        freq_transitions: last_bpf_stats.2,
+                        core_utils: last_core_utils.clone(),
+                        clg_active: cpu_governor.is_active(),
+                        tuned_active: ak_governor.is_active(),
+                        fast_active: fast_lock.is_active(),
+                        affinity_active: affinity_mgr.is_active(),
+                        fas: fas_mgr.ai_snapshot(),
+                        mode_params,
+                        eem_available,
+                        eem_placement,
+                        eem_hysteresis,
+                        eem_min_util_pct,
+                        sweet_little_khz: crate::chiri::energy_model::curve(
+                            crate::common::CoreGroup::Little,
+                        )
+                        .map(|c| c.sweet_khz())
+                        .unwrap_or(0),
+                        sweet_big_khz: crate::chiri::energy_model::curve(
+                            crate::common::CoreGroup::Big,
+                        )
+                        .map(|c| c.sweet_khz())
+                        .unwrap_or(0),
+                        sweet_prime_khz: crate::chiri::energy_model::curve(
+                            crate::common::CoreGroup::Prime,
+                        )
+                        .map(|c| c.sweet_khz())
+                        .unwrap_or(0),
+                        activity_override: activity_override
+                            .as_ref()
+                            .is_some_and(|o| !o.is_empty()),
+                    };
+                    if !ai_runtime.control_gate_open_for_input(halted, is_screen_on, &ai_input) {
+                        affinity_mgr.clear_ai_eem_hysteresis_delta();
+                    }
+                    if let Some(obs) = ai_runtime.observe(ai_input, halted, is_screen_on)
+                        && obs.control_gate_open
+                    {
+                        let _applied = crate::chiri::ai::apply_proposal_if_enabled(
+                            &ai_runtime,
+                            &obs.proposal,
+                            halted,
+                            is_screen_on,
+                            &ai_mode,
+                            &cpu_governor,
+                            &mut ak_governor,
+                            &mut fas_mgr,
+                            &mut affinity_mgr,
+                        );
+                    }
+                }
 
                 // 动态超时：阻塞到最近周期任务 deadline 或事件到达（先到者打断）；负载/模式/触摸等推送事件随时打断，空闲稳态从每秒 10 次空转降为 ~1 次
                 let now_loop = Instant::now();
@@ -3868,6 +3992,12 @@ pub fn start_scheduler_thread(
                     .min(poll_cap);
                 if let Some(d) = fast_next {
                     wait = wait.min(d);
+                }
+                if ai_runtime.active() {
+                    wait = wait.min(until(
+                        last_ai_decision,
+                        ai_runtime.decision_interval(is_screen_on),
+                    ));
                 }
                 let wait_started = Instant::now();
                 let msg = match rx.recv_timeout(wait) {
@@ -4138,6 +4268,7 @@ pub fn start_scheduler_thread(
                                     pending_mode_after_fas = None;
                                     fas_affinity_hook(&mut affinity_mgr, &mut corectl_mgr, false, 0);
                                     *mode_clone.lock().unwrap() = "default".to_string();
+                                    affinity_mgr.clear_ai_eem_hysteresis_delta();
                                     crate::logger::set_diag_mode("default");
                                     mode_file.write("default");
                                     let configuration = config_clone.read().unwrap();
@@ -4193,6 +4324,7 @@ pub fn start_scheduler_thread(
 
                             *current_mode_lock = mode.clone();
                             drop(current_mode_lock);
+                            affinity_mgr.clear_ai_eem_hysteresis_delta();
 
                             crate::logger::set_diag_mode(&mode);
                             crate::logger::main_event(

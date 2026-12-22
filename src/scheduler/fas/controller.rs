@@ -26,6 +26,10 @@ pub struct FasController {
     pub(super) feedback_started_at: Instant,
     pub(super) cfg: FasRulesConfig,
     pub(super) fps_margin: f32,
+    /// [ai] 慢速 AI 偏置（默认 0；仅控制总闸打开时由 FasManager 写入）。
+    /// 只影响有效 perf floor 与温度保护阈值，不改 perf_ceil / PID / 齿轮目标。
+    pub(super) ai_perf_floor_delta: f32,
+    pub(super) ai_temp_threshold_delta_c: f64,
 
     pub(super) pid: PidController,
 
@@ -177,6 +181,52 @@ impl FasController {
             target_fps_offset: 0.0,
             util_sample_timer: Instant::now(),
             cfg,
+            ai_perf_floor_delta: 0.0,
+            ai_temp_threshold_delta_c: 0.0,
+        }
+    }
+
+    /// [ai] 设置受限偏置：perf floor delta 钳 [-0.08, 0.08]，温度保护阈值 delta 钳 [-3, 3]℃；
+    /// 原 temp_threshold=0（关闭）时温度偏置强制 0，不能用 AI 意外打开保护。
+    pub fn set_ai_bias(&mut self, perf_floor_delta: f32, temp_threshold_delta_c: f64) {
+        self.ai_perf_floor_delta = if perf_floor_delta.is_finite() {
+            perf_floor_delta.clamp(-0.08, 0.08)
+        } else {
+            0.0
+        };
+        self.ai_temp_threshold_delta_c =
+            if self.temp_threshold > 0.0 && temp_threshold_delta_c.is_finite() {
+                temp_threshold_delta_c.clamp(-3.0, 3.0)
+            } else {
+                0.0
+            };
+    }
+
+    /// [ai] 只读快照：供 AI 特征/影子日志与离线回放使用，不推进任何状态。
+    pub fn ai_snapshot(&self) -> crate::chiri::ai::FasAiSnapshot {
+        let load_only = self.uses_load_control();
+        crate::chiri::ai::FasAiSnapshot {
+            fps: self.current_fps(),
+            target_fps: self.current_target_fps,
+            perf_index: self.perf_index,
+            ema_actual_ms: self.ema_actual_ms,
+            target_fps_offset: self.target_fps_offset,
+            frame_feedback: !load_only,
+            load_only,
+            thermal_hold: self.thermal_hold,
+            is_loading: self.is_loading,
+            jank_streak: self.jank_streak,
+            jank_cooldown: self.jank_cooldown,
+            downgrade_boost_active: self.downgrade_boost_active,
+            perf_floor: if load_only {
+                self.load_control_floor()
+            } else {
+                self.effective_perf_floor()
+            },
+            perf_ceil: self.effective_perf_ceil(),
+            temp_threshold_c: self.effective_temp_threshold(),
+            current_temperature_c: self.current_temperature,
+            fps_margin: self.fps_margin,
         }
     }
 
@@ -268,9 +318,11 @@ impl FasController {
         !self.uses_load_control()
     }
 
-    /// load-only 的地板：沿用配置 base，不叠加 current_target_fps bonus，帧反馈暂停时目标帧率与负载无关
+    /// load-only 的地板：沿用配置 base（叠加同一 AI 偏置），不叠加 current_target_fps bonus，帧反馈暂停时目标帧率与负载无关
     pub(super) fn load_control_floor(&self) -> f32 {
-        self.cfg.perf_floor.min(self.cfg.perf_ceil)
+        (self.cfg.perf_floor + self.ai_perf_floor_delta)
+            .clamp(0.0, 0.45)
+            .min(self.cfg.perf_ceil)
     }
 
     /// 负载事件推进热护栏，仅 load-only、热护栏进入或 perf 实际变化时才 apply_freqs
@@ -330,7 +382,16 @@ impl FasController {
     pub(super) fn effective_perf_floor(&self) -> f32 {
         let base = self.cfg.perf_floor;
         let fps_bonus = ((self.current_target_fps - 60.0).max(0.0) * 0.004).min(0.25);
-        (base + fps_bonus).min(0.45)
+        (base + fps_bonus + self.ai_perf_floor_delta).clamp(0.0, 0.45)
+    }
+
+    /// 有效温度保护阈值：原始 temp_threshold=0 表示关闭；AI 温度偏置只在原保护开启时生效。
+    pub(super) fn effective_temp_threshold(&self) -> f64 {
+        if self.temp_threshold <= 0.0 || self.ai_temp_threshold_delta_c == 0.0 {
+            self.temp_threshold
+        } else {
+            (self.temp_threshold + self.ai_temp_threshold_delta_c).clamp(30.0, 90.0)
+        }
     }
 
     /// 有效 perf_ceil
@@ -1062,6 +1123,30 @@ pub(crate) mod tests {
         // 地板用配置 base 0.10，不叠加 144fps 的 target_fps bonus（否则为 0.35）
         assert!(controller.effective_perf_floor() > controller.cfg.perf_floor);
         assert!((controller.perf_index - 0.10).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ai_floor_bias_is_consistent_between_frame_and_load_only_paths() {
+        let mut controller = controller_with_policy();
+        controller.cfg.perf_floor = 0.10;
+        controller.cfg.perf_ceil = 0.60;
+        controller.current_target_fps = 120.0;
+        controller.set_ai_bias(0.05, 0.0);
+        controller.warmup_remaining = 0;
+        controller.last_frame_at = Some(Instant::now());
+
+        // 帧反馈路径：base 0.10 + 120fps bonus 0.24 + AI 偏置 0.05 = 0.39
+        assert!((controller.effective_perf_floor() - 0.39).abs() < 1e-6);
+        let frame_snapshot = controller.ai_snapshot();
+        assert!(!frame_snapshot.load_only);
+        assert!((frame_snapshot.perf_floor - 0.39).abs() < 1e-6);
+
+        // load-only 路径：base 0.10 + AI 偏置 0.05，不带 target_fps bonus；快照与实际 floor 必须一致
+        controller.set_frame_feedback_enabled(false);
+        assert!((controller.load_control_floor() - 0.15).abs() < 1e-6);
+        let load_snapshot = controller.ai_snapshot();
+        assert!(load_snapshot.load_only);
+        assert!((load_snapshot.perf_floor - 0.15).abs() < 1e-6);
     }
 
     #[test]

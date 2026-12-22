@@ -1,6 +1,6 @@
 ## [overview] 项目概述
 
-**ChiRi** 是 Android CPU 智能调度控制系统（Magisk/KernelSU 模块），核心是 Rust 守护进程（二进制 `chiri`）：eBPF 内核探针采集 CPU 调度事件与渲染帧数据，结合 FAS 帧感知调度和 CLG 负载调速器动态调频。
+**ChiRi** 是 Android CPU 智能调度控制系统（Magisk/KernelSU 模块），核心是 Rust 守护进程（二进制 `chiri`）：eBPF 内核探针采集 CPU 调度事件与渲染帧数据，结合 FAS 帧感知调度和 CLG 负载调速器动态调频。另设慢速 AI 调度辅助层（`src/chiri/ai.rs`）：复用现有遥测/负载/FAS 缓存做受限偏置建议与观测日志，不新增采样线程；当前测试版 `shadow_enabled: true`、`control_enabled: true`、`control_targets` 仅开启 `clg_eem`（Tuned/FAS 关闭），进行 CLG-EEM 受限控制观察，并预留 `preference_offset ∈ [-4,+4]` 偏好偏移接口（默认 `0`，无外部调用方）。当前模型只是 45→8→7 的人工先验浅层 MLP 偏置器，不是训练得到的真正 AI 模型。
 
 本仓库为 ChiRi（自 imacte/yumi fork，README "Based on imacte/yumi"），调度代码在 `src/chiri/`。`src/scheduler/` 只剩 FAS 引擎（ChiRi 的 fas 模式在用）与 policy 探测工具，Yumi 调度兜底已删除（2026-09-22）：非 ChiRi SoC 不接管 CPU，只跑监控/WebUI/日志。新功能、调优只落 `src/chiri/` 和处理器配置 `module/config/{soc}/`。
 
@@ -18,13 +18,14 @@ src/                  # Rust 守护进程主代码
   scheduler/          # FAS 引擎（ChiRi 复用）+ policy 探测工具（Yumi 调度兜底已删，2026-09-22）
     fas/              # FAS 核心：PID 控制器、帧率档位、frame_pipeline
   chiri/              # ChiRi 调度（发展主线；特定 SoC 触发；含 CLG、akmode 明日方舟特调、fas_manager FAS 帧感知调度、touch_detect 触摸升频、affinity 按核亲和/线程迁移、core_ctl 核心在线接管、scheduler.rs 一次性系统调整（cpuidle/IO/cpu_boost/内核 Sched 参数，含 DOWN 停摆的快照与还原））
+  chiri/ai.rs         # 慢速 AI 调度辅助层：45→8→7 tanh 微型 MLP、双层安全钳制、内部门控、JSONL 影子日志（默认只在调度主循环内按节拍推理）
   chiri/affinity_blacklist.yaml  # 线程亲和黑名单（编译期嵌入：系统关键进程默认名单 + re: 正则；含 com.example 示例；用户/WebUI 不可改）
   rhine.rs            # 实验室（ChiRi 专属）：rhine-init.yaml 解析、rhine.chr / rhine-back.chr 读写、启用与还原、运行时监听
   common.rs / fas_types.rs / i18n.rs / logger.rs
 yumi-ebpf/            # eBPF 探针（bpfel-unknown-none，build-std 编译；独立 workspace，不在根 members；sched_switch + queueBuffer + 遥测计数探针）
 xtask/                # 构建脚本（cargo xtask build 完成编译打包 zip）
 module/               # Magisk/KernelSU 模块载体（module.prop、customize.sh、service.sh）
-  config/             # meta.yaml（可改抬头）+ feature.yaml（调优段）+ rules.yaml + i18n (en.ftl / zh.ftl)；字段说明书在 mdocs/*-example.yaml（不随构建嵌入）；<soc>/ 处理器子目录（meta/feature/soc 三件套齐全，缺一即编译失败；8475/8998/8650/zumapro 各自一份）+ normal/tuned_profiles.yaml、normal/scenemode.yaml、normal/fas.yaml（FAS 白名单）、normal/fas/<配置名>.yaml 每应用 FAS 调优（编译期嵌入）；rhine-init.yaml 实验室模式定义（同样只进二进制）
+  config/             # meta.yaml（可改抬头）+ feature.yaml（调优段）+ rules.yaml + i18n (en.ftl / zh.ftl)；字段说明书在 mdocs/*-example.yaml（不随构建嵌入）；<soc>/ 处理器子目录（meta/feature/soc 三件套齐全，缺一即编译失败；8475/8998/8650/zumapro 各自一份）+ normal/tuned_profiles.yaml、normal/scenemode.yaml、normal/fas.yaml（FAS 白名单）、normal/ai.yaml + normal/ai_model.yaml（慢速 AI 配置与模型，编译期嵌入）、normal/fas/<配置名>.yaml 每应用 FAS 调优（编译期嵌入）；rhine-init.yaml 实验室模式定义（同样只进二进制）
   rhine.chr           # 实验室状态（对外暴露、可手改；空/只有注释 = 未启用）。rhine-back.chr 由 daemon 生成，不随包
 webui/                # Svelte 5(runes) + TypeScript + Vite 管理界面（2026-10-15 起 MIUIX 观感 + Material You 动态配色，弃用 ak-ui）；分层 kernel/shell → contract → data → views，theme.ts 按 seed 注入 --md-*/--sig-*，tests/ 为纯逻辑断言（详见 webui/README.md 与 webui/DESIGN.md）
   scripts/fetch-fonts.mjs  # 构建期拉取字体（predev/prebuild 自动执行）：Poppins 拉丁 + Noto Sans SC 中文子集，产物 src/assets/fonts/ 不入库
@@ -34,7 +35,7 @@ updateInformation/    # 更新.json 与 changelog（changelog.md / HotUpdateInfo
 .github/workflows/    # CI：Node 24 + Rust nightly + NDK r29；cargo-ndk/bpf-linker 走官方预编译二进制 + rust-cache；提交信息含 "skip ci"（不分大小写）时跳过该次构建；push 变更全落在 docs/agentsdocs/mdocs/.archive/.trae/.cursor/.codebuddy/.workbuddy 时不触发（tag 发布不受 path 过滤影响）；**加速前基线 run #77 总 220s**（分步见 `05-maint.md` 的 CI 取证条），三项加速落地后热命中预期 110~130s
 AppOptR/              # 第三方 submodule（线程调整参考实现，锁 commit；内部文件勿移动/改写，否则污染 submodule 工作区）
 LittleYouran_CTS_3/   # 第三方 submodule（CPU Turbo Scheduler 二改；feature.yaml Scheduler 段参数的借鉴来源）
-devimpbin/            # devimp 日志工作区（AI 协作用，gitignore）：logd_*.tar.gz 导出包（内层 .tar.zst/.tar.lz4/.tar）→ dvrun.py 解包 → 各日期子目录（daemon.log / status.csv / main_*.log / aff_*.log + analyze/main/aff/status/report 聚合表）；scratch 用完即删，一次性 probe py 不落地
+devimpbin/            # devimp 日志工作区（AI 协作用，gitignore）：logd_*.tar.gz 导出包（内层 .tar.zst/.tar.lz4/.tar）→ dvrun.py 解包 → 各日期子目录（daemon.log / status.csv / main_*.log / aff_*.log / selfcost_*.log / ai_*.log + analyze/main/aff/status/report 聚合表）；scratch 用完即删，一次性 probe py 不落地
 scripts/devimp/       # devimp 分析管道：dvrun.py（一条命令跑完解包+聚合表）、dvextract.py（内容嗅探+tar 校验）、dvlz4.py（纯标准库 LZ4 解压）、dvmain/dvaff/dvstatus.py（分文件解析）、dvcommon.py；另有 scripts/devimp-run.cmd
 scripts/devreview.py  # 代码审查辅助（只读）：codediff（改动 diff 剔注释，--staged 看暂存区、--code-only 滤注释行）+ locate（打行号）
 ```
