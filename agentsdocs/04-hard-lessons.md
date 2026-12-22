@@ -57,7 +57,17 @@
 
 - FAS 帧投喂必须全量：fps_monitor 的 `latest_frametime()` 单条投喂会把 100ms 窗口内 6 帧（60fps）丢 5 帧，所有「帧数」常数（confirm/cooldown/decay 阈值、freq_hold_frames）的时间尺度被拉长 ~6 倍，PID/防抖/jank 全面钝化（平均帧↓、1%Low 崩塌）；且无新帧时同一条陈旧 delta 被重复投喂，静态 UI 上一条 heavy 帧 ~1s 即可刷出假 loading（perf 钳 0.60~0.70，纯 UI 卡顿）。现按 ProbeState.pending 队列逐帧 try_send 全量投喂，通道满时丢弃（EMA 可容忍，绝不阻塞 fps_probe）。
 
-- FAS governor 快照/恢复：load_policies 把每 policy 的 scaling_governor 改写为 performance 配合 min=max 锁频，PolicyController 必须在 new 时快照接管前 governor、reset()（deactivate 路径）时恢复——否则 performance 泄漏给后续 CLG/akmode/系统调频，所有模式功耗拉满、低负载降频失效（用户实测「FAS 用一次之后功耗不降」的根因）。
+- FAS governor 快照/恢复只能由 `GovernorGuard` 单写：`activate` 先快照各 policy 原 governor 再切 performance，`deactivate` 先恢复频率再由 `governor.release()` 还原。`PolicyController` / `policy_mgmt` 不得再保存第二份 `orig_governor`、重读或重写 governor——在 Guard 已切档后取快照会拿到假 `performance`，双写者还会互相覆盖并让 performance 泄漏到后续 CLG/akmode/系统调频。否则用户会看到「FAS 用一次之后功耗不降」。
+
+- **raw foreground 是探针输入，不是 FAS 激活资格**：`app_detect` 的 raw 值是未过滤 cgroup 首候选，可被 systemui/IME 等干扰；四个 FAS 激活入口只能校验过滤后的前台快照、FAS ready、owner 身份/starttime 与冷却。1222 包的合法 `reduce -> fas` 曾因 raw 比较在调度器侧全程未激活。raw 只留给窗口焦点核验，不能再拿来做激活前门。
+
+- **原生档锁不能被弱证据绕过，降档加速不得反向降频**：原生档识别后必须同时看到长短窗都真正接近下一档才允许普通升档（5fps 回滞）；已通知“降档加速”时 `new perf` 必须严格大于旧值，否则应走降档确认。否则低性能启发式会让 30/45/60 档反复翻转，甚至出现 `P 1.00 -> 0.90` 的“抢救降频”。
+
+- **热路径省分配不得改变采样语义**：`/proc/<tid>/stat` 省略堆分配时，栈缓冲/内联 comm 必须保留 comm 中括号与空格、UTF-8 失败语义和超长回退；`snapshot_procs` 复用 `scratch HashMap` 必须每帧交换并清空，保留全部 TGID 与基线差分。不得用截断、减字段或降采样换性能；收益仍需真机 `selfcost` 与延迟分位验证。
+
+- **FPS 静默告警只属于 FAS 帧反馈探针**：播放态旁路本来在静态页/暂停时无帧，不能报成「FAS 转开环」。`check_frame_silent` 必须检查活跃状态的 `source.frame_feedback`；普通 FAS 探针挂载后零事件仍须告警。
+
+- **分析产物不等于 `/tmp` 临时文件（2026-12-22）**：`devimpbin/<tag>/` 是解包与探针结果，必须保留；用户允许清理的是 `/tmp` 或自己明确创建的临时探针文件。曾误删 `devimpbin/1221-021905/`，随后从原始 tar 重建。清理前先确认路径与生成来源，不能按“本轮生成”一刀切删除。
 
 - FasManager 复用路径不显式 reset_runtime（其为 pub(super) 引擎内部方法）：依赖引擎 app_switch_gap 语义——去激活时已 clear_game，复活后首个真实帧的帧间隔跨越失前台时长、必然超过 app_switch_gap_ms，引擎 handle_early_exit 内部自动 reset_runtime 并落 app_switch_resume_perf；手动补 reset 反而破坏该语义。
 

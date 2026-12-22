@@ -804,6 +804,8 @@ struct SnapState {
     last_at: Option<std::time::Instant>,
     /// pid → 上轮 TGID 累计运行时间（raw ns），每帧整体滚动重建，死进程条目随之清除
     base: std::collections::HashMap<u32, u64>,
+    /// 下一帧基线复用缓冲：与 `base` 轮换，避免每秒重新分配整张进程表
+    scratch: std::collections::HashMap<u32, u64>,
 }
 static SNAP_STATE: OnceLock<Mutex<SnapState>> = OnceLock::new();
 
@@ -863,15 +865,18 @@ pub fn snapshot_procs() -> Vec<ProcSnap> {
         .map(|t| now.duration_since(t).as_nanos() as u64)
         .unwrap_or(0);
     st.last_at = Some(now);
-    let mut out = Vec::new();
-    let mut next_base = std::collections::HashMap::new();
+    let mut out = Vec::with_capacity(st.base.len().max(64));
+    let mut next_base = std::mem::take(&mut st.scratch);
+    next_base.clear();
+    next_base.reserve(st.base.len());
     // aya 0.14：keys() 直接返回 MapKeys 迭代器，逐项 Result
     for k in tgid_run_map.keys().flatten() {
         let raw = tgid_run_map.get(&k, 0).unwrap_or(0);
         // 全 TGID 都进入输出与新基线；名称查找在输出筛选后单独完成
         append_proc_snapshot(k, raw, win_ns, &st.base, &mut next_base, &mut out);
     }
-    st.base = next_base;
+    std::mem::swap(&mut st.base, &mut next_base);
+    st.scratch = next_base;
     out
 }
 

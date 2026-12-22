@@ -357,32 +357,8 @@ impl FasController {
 
         for (idx, policy) in clusters.iter().enumerate() {
             let pid = policy.id;
-            // 先快照 governor 再改写 performance，退出时按快照恢复，防止泄漏到 CLG/akmode/系统调频
-            let orig_governor = fs::read_to_string(format!(
-                "/sys/devices/system/cpu/cpufreq/policy{}/scaling_governor",
-                pid
-            ))
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-            // [silent-skip] governor 切换失败被 `let _ =` 吞掉（utils::write_sysfs 仅留 debug 兜底）
-            // 锁频仍生效但可能受系统调频竞争者干扰，属可降级/可自愈异常，按 warn
-            if let Err(e) = crate::utils::write_sysfs(
-                &format!(
-                    "/sys/devices/system/cpu/cpufreq/policy{}/scaling_governor",
-                    pid
-                ),
-                "performance",
-            ) {
-                warn!(
-                    "{}",
-                    t_with_args(
-                        "fas-governor-write-failed",
-                        &fluent_args!("pid" => pid.to_string(), "error" => e.to_string())
-                    )
-                );
-            }
-
+            // governor 由 FasManager 的 GovernorGuard 独占快照/切换/恢复；这里只接管频率，
+            // 不在已切 performance 后再取第二份快照或重复写回，避免虚假的 performance 快照与双写者竞争。
             let mut freqs: Vec<u32> = fs::read_to_string(format!(
                 "/sys/devices/system/cpu/cpufreq/policy{}/scaling_available_frequencies",
                 pid
@@ -493,7 +469,6 @@ impl FasController {
                 pid as usize,
                 profile,
                 max_f,
-                orig_governor,
                 fas_rules.verify_freq_interval_secs,
             );
             // 初始化写失败时标记待重试：首个 apply 即使目标回落到 max_f 也会再写一次
@@ -572,7 +547,6 @@ mod tests {
             0,
             ClusterProfile::default(),
             current_freq,
-            None,
             1,
         );
         policy.write_pending = write_pending;

@@ -21,6 +21,10 @@ const DOWNGRADE_MIN_DWELL_FRAMES: u32 = 120;
 /// 升档落点 perf 的上限：`(new_fps / 144)` 在高帧率档超出本值即被截断，即升档瞬间的 perf 落点
 /// 调低 = 升档后从更低处起步（稳态由 PID decay 收敛），突发卡顿仍由 pid_jank 紧急跳频抬回
 const MIN_UPGRADE_PERF_CEIL: f32 = 0.62;
+/// 降档触发：长窗均值低于当前目标 10fps 才认为掉档。
+const DOWNGRADE_TRIGGER_GAP_FPS: f32 = 10.0;
+/// 短窗恢复确认/原生档退出：要求接近当前目标 5fps 内，避免在 -10fps 边界来回翻转。
+const RECOVERY_HYSTERESIS_FPS: f32 = 5.0;
 
 // [decision]
 
@@ -115,6 +119,13 @@ impl FasController {
 
     pub(super) fn do_gear_switch(&mut self, new_fps: f32, perf: f32, dampen: u32) {
         let old = self.current_target_fps;
+        // 离开原生档时解除锁定；原生档识别本身先写入锁定值，随后以同一目标调用本函数，因此会保留。
+        if self
+            .native_gear_lock
+            .is_some_and(|locked| (locked - new_fps).abs() >= 0.5)
+        {
+            self.native_gear_lock = None;
+        }
         self.current_target_fps = new_fps;
         self.refresh_cached_values();
         self.upgrade_confirm_frames = 0;
@@ -164,6 +175,9 @@ impl FasController {
 
     pub(super) fn evaluate_gear(&mut self, avg_fps: f32, recent30: f32) -> GearDecision {
         let tfps = self.current_target_fps;
+        let native_locked = self
+            .native_gear_lock
+            .is_some_and(|locked| (locked - tfps).abs() < 0.5);
 
         // ── 升档判断 ──
         if let Some(next) = self.next_gear() {
@@ -197,8 +211,15 @@ impl FasController {
                 // 无帧率证据的两档跳跃。游戏锁 60 时曾因这两条路径反复 60↔120（3 秒级），
                 // 只提高目标与频率，并不会让游戏多产帧。
                 let modest_gap = next - tfps <= 30.0;
-                if recent30 >= next - 10.0 && avg_fps >= tfps * 0.9 && self.fps_window.count() >= 60
-                {
+                // 原生档已确认时，必须同时看到长/短窗都真正接近下一档才允许退出；
+                // 否则 45fps 原生锁会在 50fps 噪声边界上反复 45↔60。
+                let normal_upgrade_ready = if native_locked {
+                    recent30 >= next - RECOVERY_HYSTERESIS_FPS
+                        && avg_fps >= next - DOWNGRADE_TRIGGER_GAP_FPS
+                } else {
+                    recent30 >= next - DOWNGRADE_TRIGGER_GAP_FPS && avg_fps >= tfps * 0.9
+                };
+                if normal_upgrade_ready && self.fps_window.count() >= 60 {
                     self.upgrade_confirm_frames += 1;
                     self.downgrade_confirm_frames = 0;
                     if self.upgrade_confirm_frames >= confirm {
@@ -209,7 +230,8 @@ impl FasController {
                             dampen: scale_frames(self.cfg.gear_dampen_frames, next),
                         };
                     }
-                } else if modest_gap
+                } else if !native_locked
+                    && modest_gap
                     && avg_fps >= tfps - 5.0
                     && self.perf_index < 0.50
                     && self.fps_window.count() >= 90
@@ -225,7 +247,8 @@ impl FasController {
                     }
                 // 低 perf 稳帧升档路径：打破「频率被压住 → 帧率上不去 → 升不了档」死锁
                 // perf 低说明频率有余量，稳帧跑满当前目标即使 recent30 未达 next-10 也给机会；门槛 0.40
-                } else if modest_gap
+                } else if !native_locked
+                    && modest_gap
                     && avg_fps >= tfps - 2.0
                     && self.perf_index < 0.40
                     && self.fps_window.count() >= 90
@@ -275,6 +298,7 @@ impl FasController {
                 // 原生档位识别优先于极端卡顿判定：游戏自己锁在低档（窗口均值贴住该档、标准差小）直接降目标档
                 // 判据须与 `detect_native_gear` 自身要求（`|avg - g| < 8`、stddev < 10%）自洽，否则该支不可达
                 if let Some(native) = self.detect_native_gear(avg_fps) {
+                    self.native_gear_lock = Some(native);
                     // [silent-rewrite] 原生档识别改写降档落点：不经验证计数直接降到游戏自锁档
                     // 与常规确认降档在 status.csv 上同形，事后无法回溯降档依据
                     warn!(
@@ -319,8 +343,8 @@ impl FasController {
                         );
                     }
                 // 取消阈值与升档判据同源：进入本分支前提是长窗 `avg < tfps - 10.0`，短窗 `recent30` 也回到
-                // `tfps - 10.0` 以上说明只是瞬时长窗低谷，清零计数不降档；该界为已知脆弱点，勿再放宽
-                } else if recent30 >= tfps - 10.0 {
+                // `tfps - 5.0` 以上才说明短窗恢复，留出 5fps 回滞防边界抖动
+                } else if recent30 >= tfps - RECOVERY_HYSTERESIS_FPS {
                     self.cancel_boost();
                     self.downgrade_confirm_frames = 0;
                 } else if self.downgrade_dwell_frames > 0 {
@@ -344,26 +368,34 @@ impl FasController {
                     self.downgrade_confirm_frames = 0;
                 } else if !self.downgrade_boost_active && self.downgrade_confirm_frames == 0 {
                     let boost_inc = self.scaled_boost_inc();
-                    self.downgrade_boost_active = true;
-                    let scaled_duration =
-                        scale_frames(self.cfg.downgrade_boost_duration, self.current_target_fps);
-                    self.downgrade_boost_remaining = scaled_duration;
-                    self.downgrade_boost_perf_saved = self.perf_index;
-                    self.perf_index = (self.perf_index + boost_inc).min(0.90);
-                    // [level] 降档加速 = 降级被暂缓：帧率跌破门槛先给一次 perf 抢救，加速期满自动衰减回落
-                    // 可自愈可降级，故 warn；每个 boost 周期只落一次
-                    warn!(
-                        "{}",
-                        t_with_args(
-                            "fas-downgrade-boost",
-                            &fluent_args!(
-                                "avg" => format!("{:.1}", avg_fps),
-                                "old" => format!("{:.2}", self.downgrade_boost_perf_saved),
-                                "new" => format!("{:.2}", self.perf_index),
-                                "inc" => format!("{:.3}", boost_inc)
+                    let boosted = (self.perf_index + boost_inc).min(0.90);
+                    if boosted > self.perf_index {
+                        self.downgrade_boost_active = true;
+                        let scaled_duration = scale_frames(
+                            self.cfg.downgrade_boost_duration,
+                            self.current_target_fps,
+                        );
+                        self.downgrade_boost_remaining = scaled_duration;
+                        self.downgrade_boost_perf_saved = self.perf_index;
+                        self.perf_index = boosted;
+                        // [level] 降档加速 = 降级被暂缓：帧率跌破门槛先给一次 perf 抢救，加速期满自动衰减回落
+                        // 可自愈可降级，故 warn；每个 boost 周期只落一次
+                        warn!(
+                            "{}",
+                            t_with_args(
+                                "fas-downgrade-boost",
+                                &fluent_args!(
+                                    "avg" => format!("{:.1}", avg_fps),
+                                    "old" => format!("{:.2}", self.downgrade_boost_perf_saved),
+                                    "new" => format!("{:.2}", self.perf_index),
+                                    "inc" => format!("{:.3}", boost_inc)
+                                )
                             )
-                        )
-                    );
+                        );
+                    } else {
+                        // 已在救援上限之上：不能把“抢救”写成降频，直接进入常规确认降档。
+                        self.downgrade_confirm_frames += 1;
+                    }
                 } else if self.downgrade_boost_active && self.downgrade_boost_remaining > 0 {
                     self.downgrade_boost_remaining -= 1;
                     if self.downgrade_boost_remaining == 0 {

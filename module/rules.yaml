@@ -6,10 +6,11 @@
 # [global-switches]
 dynamic_enabled: true
 global_mode: "default"
-# Activity 级 boost 只保留启动/高负载入口的前 30s；到期回退包名级/全局模式。
-# 实测 QQ 的 SplashActivity 键会覆盖整段会话（1210 包 261,931 tick、29.85 Wh），
-# 长驻 boost 会把 idle 地板抬到 0.25 以上；包名级 boost 不受此字段影响。0 = 关闭。
-activity_boost_ttl_secs: 30
+# Activity 级 boost 只保留启动/高负载入口的前 10s；到期回退包名级/全局模式。
+# 1221/1222 包实测：30s 上限已生效，但 QQ SplashActivity 仍占 boost 时长 99%，
+# 同 activity 放电均值 boost 4.99W / default 3.49W；缩短至 10s 保留启动加速并减少长驻升频。
+# 包名级 boost 不受此字段影响。0 = 关闭。
+activity_boost_ttl_secs: 10
 
 app_modes:
 # Activity 级规则：键可写成 `pkg/.SomeActivity`（命中优先于同包名键，示例 `com.tencent.mm/.Chat`）。
