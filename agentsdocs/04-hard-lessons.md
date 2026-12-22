@@ -71,6 +71,12 @@
 
 - **帧反馈 generation 与窗口焦点 generation 必须分离**：`FrameSource.generation` 负责拒绝旧帧事件，反馈暂停/恢复会 bump；窗口探针的 `WindowRequest.generation` 必须用只在新建实例/同包 PID 替换时递增的 `focus_generation`。`reconcile_fas_focus` 也不得在 warmup/stale 时抢先暂停反馈，否则每次刚拿到的 Focused 证据都会因 generation 变更失效，同一 PID 反复 detach/attach、预热永远归零并制造 open-loop。只有最终 Focused/LoadOnly/Grace 决策才能切换反馈。
 
+- **异步窗口探针不能把首个 None 当失焦**：即使分离了 generation，反馈切换/同会话返回清掉 `confirmed_focus` 与探针，会让异步 `dumpsys` 尚未返回时的 `evidence=None` 立即判 `Grace`，再在回包后恢复，形成「暂停→摘 uprobe→重挂→预热归零」循环（1222-233948 / 70006-ai：34 次挂载，KLBQM 单 PID 激活同秒两次、退出或截图返回后 4 秒内四次）。会话缓存只绑定 `(package,pid,focus_generation)`，可在过滤前台仍为 owner 时容忍 raw foreground 的瞬态变化；新焦点会话只播种一次 5s 启动宽限（已有同会话确认即使过期也不重播），过滤前台失去 owner 立即清缓存，过期仍走 `Grace`。不要在 `fast_same`、反馈切换或同会话 `ModeChange`/`PackageSwitch` 中 invalidate 窗口证据。
+
+- **降档后的重入必须有独立回滞**：`60→45` 若因帧窗抖动未命中原生识别，`native_gear_lock` 为空，普通升档与两条低 perf 启发式会在约 50fps 时把 45 重新抬回 60；即使命中 native 锁，旧 `avg >= next-10` 也会被瞬时 111fps 骗过。所有刚从 `next` 降下来的档位（60s 退避窗内）都用 `strong_reentry`：长/短窗同时 ≥ `next-5`，并跳过两条低 perf 升档启发式；只保留真实显著超帧 `overshoot > 1.35` 的快车道。不能按瞬时峰值或单窗口均值重入。
+
+- **warmup 是启动预热，不是帧反馈静默**：`uses_load_control()` 含 12 帧预热是控制语义（预热期仍按负载调频），但把它直接用于 `fas-loop-open` 与开环通知，会让每次 FAS 激活瞬间出现「帧反馈静默/进入开环」假告警并污染 10s 持续通知计时。日志与通知只看 `frame_feedback_silent()`：反馈显式关闭，或 reset/最近有效帧超过 500ms 无新帧；预热等待首批帧的前 500ms 不算静默。
+
 - **分析产物不等于 `/tmp` 临时文件（2026-12-22）**：`devimpbin/<tag>/` 是解包与探针结果，必须保留；用户允许清理的是 `/tmp` 或自己明确创建的临时探针文件。曾误删 `devimpbin/1221-021905/`，随后从原始 tar 重建。清理前先确认路径与生成来源，不能按“本轮生成”一刀切删除。
 
 - FasManager 复用路径不显式 reset_runtime（其为 pub(super) 引擎内部方法）：依赖引擎 app_switch_gap 语义——去激活时已 clear_game，复活后首个真实帧的帧间隔跨越失前台时长、必然超过 app_switch_gap_ms，引擎 handle_early_exit 内部自动 reset_runtime 并落 app_switch_resume_perf；手动补 reset 反而破坏该语义。

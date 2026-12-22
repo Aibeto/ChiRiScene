@@ -1,9 +1,34 @@
 //! fas_focus.rs: [decision] [tests]
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(crate) const WINDOW_EVIDENCE_MAX_AGE: Duration =
     crate::monitor::window_visibility::OBSERVATION_TTL;
+
+/// 已确认焦点缓存只绑定会话（包名/PID/focus_generation），不绑定瞬态 raw foreground。
+/// raw 候选在输入法/系统叠加窗期间会变化；窗口探针异步查询返回前，调用方可在
+/// 过滤前台仍为 owner 时沿用该会话的 Focused 缓存，避免每次 raw 抖动都立即暂停帧反馈。
+pub(crate) fn same_focus_session(
+    cached: &crate::monitor::window_visibility::WindowRequest,
+    current: &crate::monitor::window_visibility::WindowRequest,
+) -> bool {
+    cached.package == current.package
+        && cached.pid == current.pid
+        && cached.generation == current.generation
+}
+
+/// 焦点缓存的可用时间：仅当过滤前台仍归 owner 时使用，并按证据 TTL 过期；
+/// 过期或 owner 已失去过滤前台时不得续期，防止 Unknown/失焦无限保活。
+pub(crate) fn usable_focus_confirmation(
+    owner_is_filtered_foreground: bool,
+    confirmed_at: Option<Instant>,
+    now: Instant,
+) -> Option<Instant> {
+    if !owner_is_filtered_foreground {
+        return None;
+    }
+    confirmed_at.filter(|at| now.saturating_duration_since(*at) < WINDOW_EVIDENCE_MAX_AGE)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FocusDecision {
@@ -260,5 +285,44 @@ mod tests {
         assert!(starttime_proves_same_process(None, Some(2000)));
         assert!(starttime_proves_same_process(Some(1000), None));
         assert!(starttime_proves_same_process(None, None));
+    }
+
+    #[test]
+    fn focus_confirmation_ignores_transient_raw_foreground_but_not_session() {
+        let request = crate::monitor::window_visibility::WindowRequest {
+            package: "com.example.game".into(),
+            pid: 42,
+            generation: 7,
+            foreground: "com.example.game".into(),
+        };
+        let mut raw_overlay = request.clone();
+        raw_overlay.foreground = "com.android.systemui".into();
+        assert!(same_focus_session(&request, &raw_overlay));
+
+        let mut new_session = request.clone();
+        new_session.generation += 1;
+        assert!(!same_focus_session(&request, &new_session));
+
+        let mut other_pid = request.clone();
+        other_pid.pid += 1;
+        assert!(!same_focus_session(&request, &other_pid));
+    }
+
+    #[test]
+    fn focus_confirmation_is_bounded_and_requires_filtered_ownership() {
+        let now = Instant::now();
+        let fresh = now - Duration::from_secs(1);
+        let expired = now - WINDOW_EVIDENCE_MAX_AGE;
+        assert_eq!(
+            usable_focus_confirmation(true, Some(fresh), now),
+            Some(fresh)
+        );
+        assert_eq!(usable_focus_confirmation(true, Some(expired), now), None);
+        assert_eq!(
+            usable_focus_confirmation(false, Some(fresh), now),
+            None,
+            "owner 不再是过滤前台时不得沿用旧的 Focused 缓存"
+        );
+        assert_eq!(usable_focus_confirmation(true, None, now), None);
     }
 }

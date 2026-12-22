@@ -303,18 +303,41 @@ fn reconcile_fas_focus(
     let foreground_is_owner = snapshot
         .as_ref()
         .is_some_and(|snapshot| snapshot.is_valid() && snapshot.package.as_ref() == owner);
+    // 已确认焦点缓存只对同一焦点会话、且过滤前台仍为 owner 时有效；一旦 owner 失去过滤前台，
+    // 立即丢弃缓存，避免切回时被过期证据误续期，也让下一次进入能重新获得一次有界探针宽限。
+    if !foreground_is_owner {
+        *confirmed_focus = None;
+    }
     let fast_same =
         foreground_is_owner && raw_foreground.as_ref() == owner && owner_matches && owner_allowed;
     if fast_same {
-        let feedback_changed = manager
-            .frame_source()
-            .is_some_and(|source| !source.frame_feedback);
         manager.set_frame_feedback_enabled(true);
         manager.cancel_delayed_exit();
         *pending_mode = None;
-        let had_confirmation = confirmed_focus.take().is_some();
-        if feedback_changed || had_confirmation {
-            probe.invalidate();
+        if let Some(source) = manager.frame_source() {
+            // 所有与 owner 一致的快路径证据持续刷新缓存；之后 raw 只短暂变化时，
+            // 用 TTL 宽限覆盖异步窗口查询的等待时间，而不是立刻暂停反馈。
+            let now = Instant::now();
+            match confirmed_focus.as_mut() {
+                Some((request, observed_at))
+                    if request.package == owner
+                        && request.pid == source.pid
+                        && request.generation == focus_generation =>
+                {
+                    *observed_at = now;
+                }
+                _ => {
+                    *confirmed_focus = Some((
+                        WindowRequest {
+                            package: owner.clone(),
+                            pid: source.pid,
+                            generation: focus_generation,
+                            foreground: raw_foreground.to_string(),
+                        },
+                        now,
+                    ));
+                }
+            }
         }
         return;
     }
@@ -331,22 +354,42 @@ fn reconcile_fas_focus(
         return;
     };
     let initial_request = make_request(source);
-    let previous_focus = probe
+    let probe_focus = probe
         .latest(&initial_request)
         .filter(|observation| {
             observation.visibility == WindowVisibility::Focused
                 && observation.observed_at.elapsed() < fas_focus::WINDOW_EVIDENCE_MAX_AGE
         })
-        .map(|observation| observation.observed_at)
-        .or_else(|| {
-            confirmed_focus
-                .as_ref()
-                .filter(|(request, observed_at)| {
-                    *request == initial_request
-                        && observed_at.elapsed() < fas_focus::WINDOW_EVIDENCE_MAX_AGE
-                })
-                .map(|(_, observed_at)| *observed_at)
-        });
+        .map(|observation| observation.observed_at);
+    let has_session_confirmation = confirmed_focus
+        .as_ref()
+        .is_some_and(|(request, _)| fas_focus::same_focus_session(request, &initial_request));
+    let cached_focus = confirmed_focus.as_ref().and_then(|(request, observed_at)| {
+        fas_focus::same_focus_session(request, &initial_request)
+            .then(|| {
+                fas_focus::usable_focus_confirmation(
+                    foreground_is_owner && owner_matches && owner_process_alive && owner_allowed,
+                    Some(*observed_at),
+                    Instant::now(),
+                )
+            })
+            .flatten()
+    });
+    let mut previous_focus = probe_focus.or(cached_focus);
+    // 新焦点会话首次进入时，窗口探针的 dumpsys 查询是异步的；先给一个 TTL 宽限，
+    // 避免首个 SystemLoadUpdate 在 observation=None 时直接走 Grace→暂停反馈→摘 uprobe。
+    // 宽限只播种一次：同会话已有确认（即使已过期）时绝不重播，防止探针故障被无限保活。
+    if previous_focus.is_none()
+        && !has_session_confirmation
+        && foreground_is_owner
+        && owner_matches
+        && owner_process_alive
+        && owner_allowed
+    {
+        let now = Instant::now();
+        *confirmed_focus = Some((initial_request.clone(), now));
+        previous_focus = Some(now);
+    }
     // 帧率当前可否取到（`frame_feedback` 使能 + 已过预热 + 最近一帧未超 FRAME_FEEDBACK_STALE=500ms）：阻止叠加窗口（输入法/小窗/帧率悬浮窗）→ VisibleUnfocused 误判为仅调频
     // 它不介入 Hidden/Unknown 的退出路径；读取位置是硬约束，必须早于下面任何可能暂停反馈的分支，否则 `last_frame_at` 不再更新、本判据恒为 false
     let frame_feedback_active = manager.frame_feedback_active();
@@ -392,13 +435,11 @@ fn reconcile_fas_focus(
                 .map(|value| value.observed_at)
                 .or(previous_focus)
                 .unwrap();
-            let feedback_changed = !source.frame_feedback;
             manager.set_frame_feedback_enabled(true);
             manager.cancel_delayed_exit();
             *pending_mode = None;
-            if feedback_changed {
-                probe.invalidate();
-            }
+            // 窗口请求的 generation 是 focus_generation，不随帧反馈启停变化；
+            // 保留本次 Focused 观测，避免刚确认焦点就因反馈切换而自废证据。
             if let Some(restored_source) = manager.frame_source() {
                 let restored_request = make_request(restored_source);
                 *confirmed_focus = Some((restored_request.clone(), observed_at));
@@ -4243,8 +4284,10 @@ pub fn start_scheduler_thread(
                             if fas_mgr.is_active() {
                                 fas_mgr.set_frame_feedback_enabled(is_screen_on);
                                 pending_mode_after_fas = None;
-                                window_probe.invalidate();
-                                confirmed_window_focus = None;
+                                if !same_session {
+                                    window_probe.invalidate();
+                                    confirmed_window_focus = None;
+                                }
                             }
                         }
                         if mode == "fas" && !fas_ready {
@@ -4466,8 +4509,6 @@ pub fn start_scheduler_thread(
                             fas_mgr.renew_if_same_pkg(&package_name);
                             fas_mgr.set_frame_feedback_enabled(is_screen_on);
                             pending_mode_after_fas = None;
-                            window_probe.invalidate();
-                            confirmed_window_focus = None;
                         }
                         if current_mode == "fas" && fas_mgr.is_active() {
                             let switched = match fas_mgr.active_pkg() {
