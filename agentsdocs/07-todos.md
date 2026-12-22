@@ -172,6 +172,14 @@
 - Pixez `MainActivity` 降 reduce，24,485 tick：p95 `1670.4→998.4MHz`，
   平均 `1014.6→776.9MHz`。
 
+### 慢速 AI 调度辅助层（2026-12-21 收口，影子优先）
+
+> 实现与契约见 `agentsdocs/03-chiri.md`「慢速 AI 调度辅助层」与 `agentsdocs/02-convention.md` 同名小节；代码收口在 `719a480`、`14bf59b`。默认 `normal/ai.yaml`: `shadow_enabled: true` / `control_enabled: false`；模型 `chiri-ai-v0.2-prior` 是人工先验，schema 2（45→8→7 tanh MLP），尚未训练。控制链路 CLG/Tuned/FAS/EEM 已接线并有单测，但当前运行禁止实际接管。
+
+- [ ] **真机影子验收（控制保持关闭）**：2026-12-22 已离线核对 `1222-011534` 的 43,226 条与合并修复后 `1222-170710`（70004-ai）的 19,831 条 schema 2 JSONL，均解析错误 0、`ctl=false` 全量；后者含真实 `mode=fas` 1,704 条（`klbqm` 2 次激活），但软件温控关闭（`thermal_cap` 恒 100、FAS `tth=0`）且无 DOWN/禁控模式样本，控制继续关闭。仍需补采热保护/DOWN/禁控场景后再进入离线回放与训练；真机验收前不得声称运行时收益或控制效果。
+- [ ] **离线回放与权重训练**：只用同 SoC/版本/`schema=2` 且 `model` 一致的数据，以 `f`（或 `in`+同版历史重建）做离线回放；训练/校准输出权重，保留 7 个输出的边界与符号语义。若特征顺序/归一化变化，先递增 `SCHEMA_VERSION` 并同步 `ai_model.yaml`、03/05 文档；训练产物落地前不得把 `v0.2-prior` 称为「训练模型」。
+- [ ] **启用控制的前置（未授权）**：必须由用户明确要求，先完成离线回放/风险评估并定义可观测触发条件与字段级回退（`control_enabled=false` 重新构建）；不得做同版本并行/交错 A/B，优先离线重放与同版本影子观察，再考虑同场景跨版本观察。启用后验证 500ms 节拍，且仍须拒绝 `vector/frozen/contingency/babel/down/doze/scenemode`、不改 `perf_ceil`。
+
 ### 待办（性能与探针）
 
 - [ ] **网易云 USB 独占切换卡音：同机时间对齐取证**：30216 / SM8550 PHB110 的 activity 拟合在 1117 包见 PlayerActivity n=69,138、P_avg=2.84W，在 1119 包 n=7,130、P_avg=3.28W；40000 有 rhine.music.database（454 个 main 记录，多为 default），但对应日志没有可归因到 USB 独占、切 APP/系统动画或音频 underrun 的事件，不能据包名套用 playback。现有活动/功耗聚合不说明切换时延。复现时同步记录 USB 独占状态、前后台包/activity 与 mode/PID、切换/动画时间、音频 underrun/xrun、帧间隔、CPU/GPU 负载与频率、PSI 和 batt_power_w；用同一设备会话定位音频卡顿对应的调度动作后再最小修正。
