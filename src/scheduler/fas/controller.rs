@@ -750,6 +750,92 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn stale_frame_reset_preserves_native_lock_and_downgrade_backoff() {
+        let mut controller = controller_with_policy();
+        controller.fps_gears = vec![30.0, 45.0, 60.0];
+        controller.current_target_fps = 60.0;
+        controller.perf_index = 0.45;
+        for _ in 0..20 {
+            controller.fps_window.push(45.5);
+        }
+        let GearDecision::Downgrade {
+            target,
+            perf,
+            dampen,
+        } = controller.evaluate_gear(45.5, 45.5)
+        else {
+            panic!("stable 45fps must lock the native gear");
+        };
+        controller.do_gear_switch(target, perf, dampen);
+        let cooldown = controller.upgrade_cooldown;
+        let downgrade_count = controller.consecutive_downgrade_count;
+        assert!(cooldown > 0);
+        assert_eq!(controller.native_gear_lock, Some(45.0));
+
+        controller.warmup_remaining = 0;
+        controller.last_frame_at = Some(Instant::now() - std::time::Duration::from_secs(1));
+        controller.update_frame(22_222_222);
+        assert_eq!(controller.native_gear_lock, Some(45.0));
+        assert_eq!(controller.current_target_fps, 45.0);
+        assert_eq!(controller.upgrade_cooldown, cooldown);
+        assert_eq!(controller.consecutive_downgrade_count, downgrade_count);
+
+        controller.set_frame_feedback_enabled(false);
+        controller.set_frame_feedback_enabled(true);
+        assert_eq!(controller.native_gear_lock, Some(45.0));
+        assert_eq!(controller.upgrade_cooldown, cooldown);
+    }
+
+    #[test]
+    fn high_refresh_downgrade_gap_avoids_90_to_75_chatter() {
+        let mut controller = controller_with_policy();
+        controller.fps_gears = vec![45.0, 75.0, 90.0];
+        controller.current_target_fps = 90.0;
+        controller.perf_index = 0.80;
+        for _ in 0..20 {
+            controller.fps_window.push(79.0);
+        }
+        assert!(matches!(
+            controller.evaluate_gear(79.0, 79.0),
+            GearDecision::Hold
+        ));
+        assert!(!controller.downgrade_boost_active);
+        assert_eq!(controller.downgrade_confirm_frames, 0);
+
+        controller.fps_window.clear();
+        for i in 0..20 {
+            controller
+                .fps_window
+                .push(if i % 2 == 0 { 65.0 } else { 85.0 });
+        }
+        assert!(matches!(
+            controller.evaluate_gear(75.0, 75.0),
+            GearDecision::Hold
+        ));
+        assert!(controller.downgrade_boost_active);
+    }
+
+    #[test]
+    fn sub_threshold_downgrade_boost_is_skipped() {
+        let mut controller = controller_with_policy();
+        controller.fps_gears = vec![45.0, 75.0, 90.0];
+        controller.current_target_fps = 90.0;
+        controller.perf_index = 0.898;
+        for i in 0..20 {
+            controller
+                .fps_window
+                .push(if i % 2 == 0 { 65.0 } else { 85.0 });
+        }
+        assert!(matches!(
+            controller.evaluate_gear(75.0, 75.0),
+            GearDecision::Hold
+        ));
+        assert_eq!(controller.perf_index, 0.898);
+        assert!(!controller.downgrade_boost_active);
+        assert_eq!(controller.downgrade_confirm_frames, 1);
+    }
+
+    #[test]
     fn downgrade_rescue_never_lowers_existing_perf() {
         let mut controller = controller_with_policy();
         controller.fps_gears = vec![30.0, 45.0, 60.0];
@@ -785,7 +871,8 @@ pub(crate) mod tests {
         controller.fps_gears = vec![45.0, 60.0, 75.0, 90.0];
         controller.current_target_fps = 90.0;
         controller.perf_index = 1.0;
-        // 1221 卡拉彼丘低帧段：平均 79.9 fps 但抖动超过原生档识别阈值，曾触发 P 1.00→0.90。
+        // 1221/1222 卡拉彼丘：90fps 目标正常落在 80–85fps，79.9fps 落在 15% 死区内，
+        // 不应再触发 90→75 降档或 P 1.00→0.90 的“加速”。
         for i in 0..20 {
             controller
                 .fps_window
@@ -794,6 +881,21 @@ pub(crate) mod tests {
 
         assert!(matches!(
             controller.evaluate_gear(79.9, 79.9),
+            GearDecision::Hold
+        ));
+        assert_eq!(controller.perf_index, 1.0);
+        assert!(!controller.downgrade_boost_active);
+        assert_eq!(controller.downgrade_confirm_frames, 0);
+
+        // 真正跌破死区时，P=1.00 也只能进入降档确认，不能被 boost 压成 0.90。
+        controller.fps_window.clear();
+        for i in 0..20 {
+            controller
+                .fps_window
+                .push(if i % 2 == 0 { 61.0 } else { 89.0 });
+        }
+        assert!(matches!(
+            controller.evaluate_gear(75.0, 75.0),
             GearDecision::Hold
         ));
         assert_eq!(controller.perf_index, 1.0);

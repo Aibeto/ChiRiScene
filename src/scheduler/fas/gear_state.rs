@@ -21,10 +21,14 @@ const DOWNGRADE_MIN_DWELL_FRAMES: u32 = 120;
 /// 升档落点 perf 的上限：`(new_fps / 144)` 在高帧率档超出本值即被截断，即升档瞬间的 perf 落点
 /// 调低 = 升档后从更低处起步（稳态由 PID decay 收敛），突发卡顿仍由 pid_jank 紧急跳频抬回
 const MIN_UPGRADE_PERF_CEIL: f32 = 0.62;
-/// 降档触发：长窗均值低于当前目标 10fps 才认为掉档。
+/// 降档触发：长窗均值低于当前目标至少 10fps 才认为掉档；高刷目标再按比例放大死区，
+/// 避免 90fps 正常落在 80–85fps 时被 80fps 边界误判成掉到 75fps。
 const DOWNGRADE_TRIGGER_GAP_FPS: f32 = 10.0;
+const DOWNGRADE_TRIGGER_RATIO: f32 = 0.15;
 /// 短窗恢复确认/原生档退出：要求接近当前目标 5fps 内，避免在 -10fps 边界来回翻转。
 const RECOVERY_HYSTERESIS_FPS: f32 = 5.0;
+/// 降档加速至少要带来可观察的 perf 增量；否则只启动一次不改变写频的 boost 周期。
+const MIN_DOWNGRADE_BOOST_GAIN: f32 = 0.005;
 
 // [decision]
 
@@ -35,6 +39,10 @@ pub(super) enum GearDecision {
 }
 
 impl FasController {
+    fn downgrade_trigger_gap(&self, target_fps: f32) -> f32 {
+        DOWNGRADE_TRIGGER_GAP_FPS.max(target_fps * DOWNGRADE_TRIGGER_RATIO)
+    }
+
     pub(super) fn detect_native_gear(&self, avg_fps: f32) -> Option<f32> {
         // [silent-return] 两处 None 提前返回与一次空匹配都是静默失效：调用方（evaluate_gear 降档段）
         // 拿到 None 就退回常规确认流，与「帧率正常不需降档」在 status.csv 上同形；每帧调用，故门控 debug
@@ -175,6 +183,7 @@ impl FasController {
 
     pub(super) fn evaluate_gear(&mut self, avg_fps: f32, recent30: f32) -> GearDecision {
         let tfps = self.current_target_fps;
+        let downgrade_gap = self.downgrade_trigger_gap(tfps);
         let native_locked = self
             .native_gear_lock
             .is_some_and(|locked| (locked - tfps).abs() < 0.5);
@@ -294,7 +303,7 @@ impl FasController {
             if self.post_loading_downgrade_guard > 0 {
                 self.downgrade_confirm_frames = 0;
                 self.cancel_boost();
-            } else if avg_fps < self.current_target_fps - 10.0 {
+            } else if avg_fps < self.current_target_fps - downgrade_gap {
                 // 原生档位识别优先于极端卡顿判定：游戏自己锁在低档（窗口均值贴住该档、标准差小）直接降目标档
                 // 判据须与 `detect_native_gear` 自身要求（`|avg - g| < 8`、stddev < 10%）自洽，否则该支不可达
                 if let Some(native) = self.detect_native_gear(avg_fps) {
@@ -359,7 +368,7 @@ impl FasController {
                                     "dwell" => self.downgrade_dwell_frames.to_string(),
                                     "avg" => format!("{:.1}", avg_fps),
                                     "target" => format!("{:.0}", self.current_target_fps),
-                                    "threshold" => format!("{:.1}", self.current_target_fps - 10.0)
+                                    "threshold" => format!("{:.1}", self.current_target_fps - downgrade_gap)
                                 )
                             )
                         );
@@ -369,7 +378,7 @@ impl FasController {
                 } else if !self.downgrade_boost_active && self.downgrade_confirm_frames == 0 {
                     let boost_inc = self.scaled_boost_inc();
                     let boosted = (self.perf_index + boost_inc).min(0.90);
-                    if boosted > self.perf_index {
+                    if boosted > self.perf_index + MIN_DOWNGRADE_BOOST_GAIN {
                         self.downgrade_boost_active = true;
                         let scaled_duration = scale_frames(
                             self.cfg.downgrade_boost_duration,
@@ -386,8 +395,8 @@ impl FasController {
                                 "fas-downgrade-boost",
                                 &fluent_args!(
                                     "avg" => format!("{:.1}", avg_fps),
-                                    "old" => format!("{:.2}", self.downgrade_boost_perf_saved),
-                                    "new" => format!("{:.2}", self.perf_index),
+                                    "old" => format!("{:.3}", self.downgrade_boost_perf_saved),
+                                    "new" => format!("{:.3}", self.perf_index),
                                     "inc" => format!("{:.3}", boost_inc)
                                 )
                             )
