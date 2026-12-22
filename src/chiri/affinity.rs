@@ -4044,6 +4044,36 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn sample_one_tid_reads_thread_starttime_not_group_starttime() {
+        fn boot_ticks() -> u64 {
+            let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+            assert!(hz > 0, "invalid USER_HZ");
+            let mut ts = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 0,
+            };
+            let rc = unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+            assert_eq!(rc, 0, "clock_gettime(CLOCK_BOOTTIME) failed");
+            let sec = u64::try_from(ts.tv_sec).expect("non-negative boot time");
+            let nsec = u64::try_from(ts.tv_nsec).expect("non-negative nanoseconds");
+            sec.saturating_mul(hz as u64)
+                .saturating_add(nsec.saturating_mul(hz as u64) / 1_000_000_000)
+        }
+
+        let proc_stat = std::fs::read_to_string("/proc/self/stat").expect("self stat");
+        let group_starttime = parse_thread_stat_bytes(proc_stat.as_bytes())
+            .and_then(|sample| sample.starttime)
+            .expect("group starttime");
+        // Linux starttime 以 USER_HZ 为粒度；若主进程与测试线程落在同一 jiffy，二者合法相等。
+        // 先等启动时钟严格越过主进程起始 tick，再创建 worker，消除该时间片竞态。
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while boot_ticks() <= group_starttime {
+            assert!(
+                Instant::now() < deadline,
+                "boot clock did not leave start tick"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
         let (tx, rx) = std::sync::mpsc::channel();
         let handle = std::thread::spawn(move || {
             let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
@@ -4051,15 +4081,17 @@ mod tests {
             std::thread::park();
         });
         let tid = rx.recv().expect("receive tid");
-        std::thread::sleep(Duration::from_millis(20));
 
         let sample = sample_one_tid(tid).expect("worker thread stat");
-        let proc_stat = std::fs::read_to_string("/proc/self/stat").expect("self stat");
-        let group_starttime =
-            parse_thread_stat_bytes(proc_stat.as_bytes()).and_then(|sample| sample.starttime);
+        let worker_stat =
+            std::fs::read_to_string(format!("/proc/self/task/{tid}/stat")).expect("worker stat");
+        let worker_starttime = parse_thread_stat_bytes(worker_stat.as_bytes())
+            .and_then(|sample| sample.starttime)
+            .expect("worker starttime");
 
-        assert!(sample.starttime.is_some());
-        assert_ne!(sample.starttime, group_starttime);
+        assert!(worker_starttime > group_starttime);
+        assert_eq!(sample.starttime, Some(worker_starttime));
+        assert_ne!(sample.starttime, Some(group_starttime));
         handle.thread().unpark();
         handle.join().expect("join worker thread");
     }

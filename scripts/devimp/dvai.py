@@ -444,7 +444,7 @@ def render_report(paths, headers, total, modes, ctl_modes, ctl_samples, errors,
                 f"head={mean([v[1] for v in ys]):+.4f} "
                 f"sd={mean([v[3] for v in ys]):+.4f} eem={mean([v[6] for v in ys]):+.4f}"
             )
-    lines += ["", "## 4. 限制", 
+    lines += ["", "## 4. 限制",
               "- 这是观测日志上的输出偏置校准，不是因果训练；没有反事实，不声称功耗/FPS 收益。",
               "- 只使用同版本/schema/模型的 `ctl=true` 样本；跨模型日志必须分开处理。",
               "- 校准只改变 b2；`b1/w1/w2/特征顺序/limits/模式门控` 未变。"]
