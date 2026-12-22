@@ -4,15 +4,20 @@
 //! - 模型：纯 Rust 微型 MLP（45 维归一化特征 → 8 个 tanh 隐单元 → 7 个 tanh 输出），权重编译期内嵌于
 //!   `module/config/normal/ai_model.yaml`，推理约数微秒级；复用 scheduler_ipc 现有遥测/负载缓存（控制能力 500ms、
 //!   影子观察亮屏 1s、息屏 5s），不新增采样线程或 sysfs 采样节点。
-//!   当前权重是 v0.2 人工先验（非训练产物）：先收集影子数据；训练/回放评估完成前控制总闸保持关闭。
+//!   当前权重是 v0.2 人工先验（非训练产物），不等同于真正意义上的 AI 模型；测试版仅在用户授权的
+//!   CLG-EEM 范围内做受限控制观察，Tuned/FAS 仍关闭。
 //! - 输入：模式/前台/屏幕状态、温度/热 cap、PSI、GPU/电池、逐核 util、BPF 统计、FAS 控制器快照、CLG/Tuned 有效参数、
 //!   EEM 曲线与亲和配置（EEM 滞回只读配置基线，不读含 AI 偏置的 effective）、activity 覆盖开关、分簇负载、
 //!   充放电状态与跨 tick 时间特征。
 //! - 输出：7 个受限偏置（区间由 `normal/ai.yaml` 的 limits 与代码硬上限双重钳制），分别适配 CLG / Tuned / FAS / EEM：
 //!   CLG 只动 up_threshold / headroom / steady_decay_step；Tuned 只动 headroom / steady_decay_step；
 //!   FAS 只动有效 perf floor / 温度保护阈值；EEM 只动跨簇迁移滞回。**绝不改 perf_ceil**（保留随时到最高频的硬约束）。
-//! - 控制总闸：`AiConfig.control_enabled` 默认 false。关闭时所有建议只落日志，不调用任何消费者 setter；
-//!   控制管线本身已接入各 governor（见 `apply_proposal_if_enabled`），待观察阶段确认后再改开关并重建。
+//! - 偏好偏移预留接口：`preference_offset ∈ [-4,+4]`（0=当前行为，-4=最省电，+4=最佳性能）。模型原始输出 `y` 不变；
+//!   映射为受限建议 `p` 时沿性能轴混合，0 时与旧映射逐位一致。`AiRuntime::set_preference_offset()` 预留给后续
+//!   外部策略/UI 调用；不绕过控制总闸、模式硬锁、limits 或消费者钳制，不改 `perf_ceil`。
+//! - 控制总闸：`AiConfig.control_enabled` 代码缺省 false，`AiControlTargets` 缺省全关（fail-closed）。
+//!   关闭时所有建议只落日志，不调用任何消费者 setter；当前测试版 `normal/ai.yaml` 按用户授权仅打开
+//!   `clg_eem: true` 做受限控制观察，Tuned/FAS 仍关闭。开关改动必须重新构建，不能热重载绕过。
 
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -35,6 +40,15 @@ pub const OUTPUT_DIM: usize = 7;
 pub const AI_SHADOW_INTERVAL: Duration = Duration::from_secs(1);
 pub const AI_CONTROL_INTERVAL: Duration = Duration::from_millis(500);
 pub const AI_SCREEN_OFF_INTERVAL: Duration = Duration::from_secs(5);
+
+/// 能力预留：AI 偏好偏移可设范围。0 = 当前状态，-4 = 最省电，+4 = 最佳性能。
+pub const AI_PREFERENCE_OFFSET_MIN: i8 = -4;
+pub const AI_PREFERENCE_OFFSET_MAX: i8 = 4;
+
+/// 钳制偏好偏移到 [-4,+4]；配置、运行时接口与建议映射共用同一口径。
+pub fn clamp_preference_offset(offset: i8) -> i8 {
+    offset.clamp(AI_PREFERENCE_OFFSET_MIN, AI_PREFERENCE_OFFSET_MAX)
+}
 
 /// 特征顺序（必须与 ai_model.yaml 的 features 逐项一致，加载时校验）。
 pub const FEATURE_NAMES: [&str; FEATURE_DIM] = [
@@ -133,6 +147,9 @@ pub struct AiConfig {
     pub control_enabled: bool,
     #[serde(default)]
     pub control_targets: AiControlTargets,
+    /// 能力预留：偏好偏移（-4 最省电 / 0 当前状态 / +4 最佳性能），只影响后续建议的方向映射。
+    #[serde(default)]
+    pub preference_offset: i8,
     #[serde(default)]
     pub limits: AiLimits,
 }
@@ -143,8 +160,27 @@ impl Default for AiConfig {
             shadow_enabled: true,
             control_enabled: false,
             control_targets: AiControlTargets::default(),
+            preference_offset: 0,
             limits: AiLimits::default(),
         }
+    }
+}
+
+impl AiConfig {
+    /// 配置入口统一归一化：偏好偏移钳到 [-4,+4]（越界 warn），limits 套硬上限。
+    fn normalize(&mut self) {
+        let clamped = clamp_preference_offset(self.preference_offset);
+        if clamped != self.preference_offset {
+            log::warn!(
+                "[ai] preference_offset={} 超出 [{},{}]，钳制为 {}",
+                self.preference_offset,
+                AI_PREFERENCE_OFFSET_MIN,
+                AI_PREFERENCE_OFFSET_MAX,
+                clamped
+            );
+            self.preference_offset = clamped;
+        }
+        self.limits.normalize();
     }
 }
 
@@ -350,15 +386,38 @@ pub struct AiProposal {
     pub eem_hysteresis_delta: f32,
 }
 
+/// 各输出沿“性能释放”方向的符号：+1 = 数值增大更偏性能，-1 = 数值增大更偏省电。
+/// - clg_up_threshold_delta：提高升频门槛/稳态下探目标 → 省电，故 -1
+/// - clg_headroom_delta / tuned_headroom_delta：余量抬高目标频率 → 性能，故 +1
+/// - steady_decay_step_delta：加大稳态下探步长 → 省电，故 -1
+/// - fas_perf_floor_delta / fas_temp_threshold_delta_c：抬高保底/延后热保护 → 性能，故 +1
+/// - eem_hysteresis_delta：加大迁移滞回=少迁移；减小=更勤迁往低成本簇 → 性能方向为 +1
+const OUTPUT_PERF_DIRECTION: [f32; OUTPUT_DIM] = [-1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0];
+
 impl AiProposal {
-    fn from_raw(raw: &[f32; OUTPUT_DIM], limits: &AiLimits) -> Self {
+    /// 模型原始 tanh 输出 → 受限建议；`preference_offset` 是策略层偏好偏移：
+    /// 0 时与旧映射逐位一致；负值向省电方向线性靠拢，正值向性能释放方向线性靠拢，
+    /// ±4 时该方向达到 `limits` 上界（仍受消费者二次硬钳制，绝不改 `perf_ceil`）。
+    fn from_raw_with_preference(
+        raw: &[f32; OUTPUT_DIM],
+        limits: &AiLimits,
+        preference_offset: i8,
+    ) -> Self {
+        let offset = clamp_preference_offset(preference_offset);
+        let alpha = offset.unsigned_abs() as f32 / AI_PREFERENCE_OFFSET_MAX as f32;
+        let direction = if offset < 0 { -1.0_f32 } else { 1.0_f32 };
         let scale = |i: usize, limit: f32| {
-            let y = if raw[i].is_finite() {
+            let limit = if limit.is_finite() { limit.abs() } else { 0.0 };
+            let mut y = if raw[i].is_finite() {
                 raw[i].clamp(-1.0, 1.0)
             } else {
                 0.0
             };
-            (y * limit.abs()).clamp(-limit.abs(), limit.abs())
+            if offset != 0 {
+                let target = OUTPUT_PERF_DIRECTION[i] * direction;
+                y = y * (1.0 - alpha) + target * alpha;
+            }
+            (y * limit).clamp(-limit, limit)
         };
         Self {
             clg_up_threshold_delta: scale(0, limits.clg_up_threshold_delta),
@@ -1111,6 +1170,7 @@ pub struct AiRuntime {
     model: Option<MlpModel>,
     history: AiHistory,
     seq: u64,
+    preference_offset: i8,
     log_header: String,
     last_log_fail_warn: Option<Instant>,
 }
@@ -1124,11 +1184,12 @@ impl AiRuntime {
         match Self::from_sources(ai_yaml, model_yaml) {
             Ok(rt) => {
                 log::info!(
-                    "[ai] model={} schema={} shadow={} control={} control_targets=clg_eem:{} tuned:{} fas:{} shadow_interval_ms={} control_interval_ms={}",
+                    "[ai] model={} schema={} shadow={} control={} preference_offset={} control_targets=clg_eem:{} tuned:{} fas:{} shadow_interval_ms={} control_interval_ms={}",
                     rt.model_id(),
                     SCHEMA_VERSION,
                     rt.cfg.shadow_enabled,
                     rt.control_enabled(),
+                    rt.preference_offset,
                     rt.cfg.control_targets.clg_eem,
                     rt.cfg.control_targets.tuned,
                     rt.cfg.control_targets.fas,
@@ -1150,11 +1211,13 @@ impl AiRuntime {
                 shadow_enabled: false,
                 control_enabled: false,
                 control_targets: AiControlTargets::default(),
+                preference_offset: 0,
                 limits: AiLimits::default(),
             },
             model: None,
             history: AiHistory::default(),
             seq: 0,
+            preference_offset: 0,
             log_header: String::new(),
             last_log_fail_warn: None,
         }
@@ -1165,12 +1228,13 @@ impl AiRuntime {
         let cfg_file: AiConfigFile =
             serde_yaml::from_str(ai_yaml).map_err(|e| format!("parse ai.yaml: {e}"))?;
         let mut cfg = cfg_file.ai;
-        cfg.limits.normalize();
+        cfg.normalize();
+        let preference_offset = cfg.preference_offset;
         let model_file: ModelFile =
             serde_yaml::from_str(model_yaml).map_err(|e| format!("parse ai_model.yaml: {e}"))?;
         let model = MlpModel::from_spec(model_file.model)?;
         let log_header = format!(
-            "# chiri-ai v={SCHEMA_VERSION} model={} schema={} input={FEATURE_DIM} hidden={} output={OUTPUT_DIM} features={} outputs={} log=jsonl keys=ts:unix_ms,seq,in:raw_input,f:features,y:raw_tanh,p:mapped_proposal,ctl:control_gate,us:infer_us",
+            "# chiri-ai v={SCHEMA_VERSION} model={} schema={} input={FEATURE_DIM} hidden={} output={OUTPUT_DIM} features={} outputs={} log=jsonl keys=ts:unix_ms,seq,in:raw_input,f:features,y:raw_tanh,p:mapped_proposal,pref:preference_offset,ctl:control_gate,us:infer_us",
             model.id,
             model.schema,
             model.hidden_dim,
@@ -1182,6 +1246,7 @@ impl AiRuntime {
             model: Some(model),
             history: AiHistory::default(),
             seq: 0,
+            preference_offset,
             log_header,
             last_log_fail_warn: None,
         })
@@ -1252,6 +1317,28 @@ impl AiRuntime {
         self.model.as_ref().map(|m| m.id.as_str()).unwrap_or("-")
     }
 
+    /// 当前生效的 AI 偏好偏移（-4 最省电 / 0 当前状态 / +4 最佳性能）。
+    #[allow(dead_code)] // 能力预留接口：待外部策略/UI 接入后读取，当前仅单测与日志使用
+    pub fn preference_offset(&self) -> i8 {
+        self.preference_offset
+    }
+
+    /// 能力预留接口：运行时设置 AI 偏好偏移，返回钳制后的实际生效值（[-4,+4]）。
+    /// 0 与未设置偏好时逐位一致；该接口只改变后续建议的映射方向，不改变控制总闸、
+    /// 模式硬锁、limits 或消费者钳制。后续外部策略/UI 接入时直接调用本方法。
+    #[allow(dead_code)] // 能力预留接口：当前尚无生产调用方
+    pub fn set_preference_offset(&mut self, offset: i8) -> i8 {
+        let effective = clamp_preference_offset(offset);
+        if effective != self.preference_offset {
+            self.preference_offset = effective;
+            log::info!(
+                "[ai] preference_offset={} (-4=max_saving, 0=current, +4=max_performance)",
+                effective
+            );
+        }
+        effective
+    }
+
     /// 纯推理（不做日志/控制），便于测试确定性。
     #[cfg(test)]
     pub fn infer(
@@ -1265,7 +1352,8 @@ impl AiRuntime {
         let features = extract_features_with_history(&sane, &history, &basis);
         let model = self.model.as_ref()?;
         let raw = model.forward(&features);
-        let proposal = AiProposal::from_raw(&raw, &self.cfg.limits);
+        let proposal =
+            AiProposal::from_raw_with_preference(&raw, &self.cfg.limits, self.preference_offset);
         Some((features, raw, proposal))
     }
 
@@ -1298,7 +1386,8 @@ impl AiRuntime {
         };
         // 历史只在本轮推理完成后推进，确保当前特征看到的是上一轮状态（首轮无历史 → 时间特征为 0/初值）
         self.history.update(&input, &basis);
-        let proposal = AiProposal::from_raw(&raw, &self.cfg.limits);
+        let proposal =
+            AiProposal::from_raw_with_preference(&raw, &self.cfg.limits, self.preference_offset);
         self.seq = self.seq.saturating_add(1);
         let ts_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1368,6 +1457,7 @@ impl AiRuntime {
             "f": f,
             "y": y,
             "p": p,
+            "pref": self.preference_offset,
             "ctl": control_gate_open,
             "us": latency_us,
         });
@@ -1532,6 +1622,7 @@ mod tests {
         let mut rt = runtime();
         assert!(rt.shadow_enabled());
         assert!(rt.control_enabled());
+        assert_eq!(rt.preference_offset(), 0);
         assert!(rt.cfg.control_targets.clg_eem);
         assert!(!rt.cfg.control_targets.tuned);
         assert!(!rt.cfg.control_targets.fas);
@@ -1652,7 +1743,8 @@ model:
         );
         let mut affinity =
             AffinityManager::new(std::sync::Arc::new(crate::utils::SysPathExist::new()));
-        let rt = disabled_runtime();
+        let mut rt = disabled_runtime();
+        rt.set_preference_offset(4);
         assert!(!apply_proposal_if_enabled(
             &rt,
             &proposal,
@@ -1668,7 +1760,8 @@ model:
 
     #[test]
     fn log_line_is_valid_json_and_has_short_keys() {
-        let rt = runtime();
+        let mut rt = runtime();
+        rt.set_preference_offset(3);
         let mut input = base_input();
         input.sanitize();
         let (features, raw, proposal) = rt.infer(&input).unwrap();
@@ -1685,15 +1778,157 @@ model:
         assert_eq!(v["v"], SCHEMA_VERSION);
         assert_eq!(v["ctl"], false);
         assert_eq!(v["model"], "chiri-ai-v0.2-prior");
+        assert_eq!(v["pref"], 3);
         assert!(v["in"].is_object());
         assert!(v["f"].is_array());
         assert!(v["y"].is_array());
         assert!(v["p"].is_object());
+        assert!(rt.log_header.contains("pref:preference_offset"));
         assert!(
             line.len() < 2048,
             "1s shadow line should stay compact: {}",
             line.len()
         );
+    }
+
+    #[test]
+    fn preference_offset_zero_preserves_legacy_mapping() {
+        let rt = runtime();
+        let limits = &rt.cfg.limits;
+        let raw = [0.23, -0.41, 0.37, -0.29, 0.55, -0.17, 0.61];
+        let p = AiProposal::from_raw_with_preference(&raw, limits, 0);
+        let scale = |i: usize, lim: f32| (raw[i] * lim).clamp(-lim, lim);
+        assert_eq!(
+            p.clg_up_threshold_delta,
+            scale(0, limits.clg_up_threshold_delta)
+        );
+        assert_eq!(p.clg_headroom_delta, scale(1, limits.clg_headroom_delta));
+        assert_eq!(
+            p.tuned_headroom_delta,
+            scale(2, limits.tuned_headroom_delta)
+        );
+        assert_eq!(
+            p.steady_decay_step_delta,
+            scale(3, limits.steady_decay_step_delta)
+        );
+        assert_eq!(
+            p.fas_perf_floor_delta,
+            scale(4, limits.fas_perf_floor_delta)
+        );
+        assert_eq!(
+            p.fas_temp_threshold_delta_c,
+            scale(5, limits.fas_temp_threshold_delta_c)
+        );
+        assert_eq!(
+            p.eem_hysteresis_delta,
+            scale(6, limits.eem_hysteresis_delta)
+        );
+    }
+
+    #[test]
+    fn preference_offset_clamps_and_moves_proposals_monotonically() {
+        let limits = runtime().cfg.limits;
+        let raw = [0.23, -0.41, 0.37, -0.29, 0.55, -0.17, 0.61];
+        let p_min = AiProposal::from_raw_with_preference(&raw, &limits, -4);
+        let p_zero = AiProposal::from_raw_with_preference(&raw, &limits, 0);
+        let p_max = AiProposal::from_raw_with_preference(&raw, &limits, 4);
+        let p_clamped = AiProposal::from_raw_with_preference(&raw, &limits, 99);
+        assert_eq!(p_max, p_clamped);
+
+        let saving = [
+            p_min.clg_up_threshold_delta,
+            p_min.clg_headroom_delta,
+            p_min.tuned_headroom_delta,
+            p_min.steady_decay_step_delta,
+            p_min.fas_perf_floor_delta,
+            p_min.fas_temp_threshold_delta_c,
+            p_min.eem_hysteresis_delta,
+        ];
+        let zero = [
+            p_zero.clg_up_threshold_delta,
+            p_zero.clg_headroom_delta,
+            p_zero.tuned_headroom_delta,
+            p_zero.steady_decay_step_delta,
+            p_zero.fas_perf_floor_delta,
+            p_zero.fas_temp_threshold_delta_c,
+            p_zero.eem_hysteresis_delta,
+        ];
+        let performance = [
+            p_max.clg_up_threshold_delta,
+            p_max.clg_headroom_delta,
+            p_max.tuned_headroom_delta,
+            p_max.steady_decay_step_delta,
+            p_max.fas_perf_floor_delta,
+            p_max.fas_temp_threshold_delta_c,
+            p_max.eem_hysteresis_delta,
+        ];
+        let lims = [
+            limits.clg_up_threshold_delta,
+            limits.clg_headroom_delta,
+            limits.tuned_headroom_delta,
+            limits.steady_decay_step_delta,
+            limits.fas_perf_floor_delta,
+            limits.fas_temp_threshold_delta_c,
+            limits.eem_hysteresis_delta,
+        ];
+
+        for i in 0..OUTPUT_DIM {
+            let direction = OUTPUT_PERF_DIRECTION[i];
+            let s = direction * saving[i];
+            let z = direction * zero[i];
+            let p = direction * performance[i];
+            assert!(s < z && z < p, "output {i} is not monotonic: {s} {z} {p}");
+            assert!(
+                (s + lims[i]).abs() < 1e-6,
+                "output {i} must reach saving limit {}: {s}",
+                lims[i]
+            );
+            assert!(
+                (p - lims[i]).abs() < 1e-6,
+                "output {i} must reach performance limit {}: {p}",
+                lims[i]
+            );
+        }
+
+        let mut rt = runtime();
+        assert_eq!(rt.preference_offset(), 0);
+        assert_eq!(rt.set_preference_offset(9), 4);
+        assert_eq!(rt.preference_offset(), 4);
+        assert_eq!(rt.set_preference_offset(-9), -4);
+        assert_eq!(rt.preference_offset(), -4);
+        assert_eq!(rt.set_preference_offset(0), 0);
+        assert_eq!(rt.preference_offset(), 0);
+    }
+
+    #[test]
+    fn preference_offset_config_is_clamped() {
+        let model_yaml = crate::common::embedded_config_file("normal/ai_model.yaml").unwrap();
+        let base = crate::common::embedded_config_file("normal/ai.yaml").unwrap();
+        let high = base.replace("preference_offset: 0", "preference_offset: 9");
+        let high_rt = AiRuntime::from_sources(&high, model_yaml).expect("high config");
+        assert_eq!(high_rt.preference_offset(), 4);
+        let low = base.replace("preference_offset: 0", "preference_offset: -9");
+        let low_rt = AiRuntime::from_sources(&low, model_yaml).expect("low config");
+        assert_eq!(low_rt.preference_offset(), -4);
+    }
+
+    #[test]
+    fn runtime_preference_offset_changes_proposals_without_opening_gate() {
+        let mut rt = disabled_runtime();
+        let input = base_input();
+        let (_, _, p_zero) = rt.infer(&input).unwrap();
+        rt.set_preference_offset(4);
+        let (_, _, p_perf) = rt.infer(&input).unwrap();
+        rt.set_preference_offset(-4);
+        let (_, _, p_save) = rt.infer(&input).unwrap();
+        assert!(p_perf.clg_headroom_delta > p_zero.clg_headroom_delta);
+        assert!(p_save.clg_headroom_delta < p_zero.clg_headroom_delta);
+        assert!(p_perf.clg_up_threshold_delta < p_zero.clg_up_threshold_delta);
+        assert!(p_save.clg_up_threshold_delta > p_zero.clg_up_threshold_delta);
+        rt.set_preference_offset(0);
+        let (_, _, p_back) = rt.infer(&input).unwrap();
+        assert_eq!(p_back, p_zero);
+        assert!(!rt.control_gate_open_for_input(false, true, &input));
     }
 
     #[test]

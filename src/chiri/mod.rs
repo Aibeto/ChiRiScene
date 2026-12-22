@@ -2937,8 +2937,11 @@ pub fn start_scheduler_thread(
             // 温度滤波：MTK soc_max 跳变极大，不滤波会让热保护 cap 周期性 bang-bang 震荡
             let mut batt_filter = TempFilter::new(-10.0, 70.0, 10.0, 1.0);
             let mut cpu_filter = TempFilter::new(5.0, 110.0, 12.0, 3.0);
-            // [ai] 慢速 AI 调度辅助层：按决策节拍复用遥测/负载缓存，不新建线程；控制总闸默认关闭
+            // [ai] 慢速 AI 调度辅助层：按决策节拍复用遥测/负载缓存，不新建线程；总闸由 ai.yaml 决定
+            // （代码缺省关闭，当前测试版按用户授权仅开启 CLG-EEM 受限控制观察）
             let mut ai_runtime = crate::chiri::ai::AiRuntime::new();
+            // [ai] 偏好偏移预留接口：后续外部策略/UI 接入时在事件分支调用
+            // ai_runtime.set_preference_offset(-4..=4)；当前取 normal/ai.yaml 默认 0（与旧行为一致）。
             // [ai] 最近一次充放电状态（status 节点权威值，1s 块刷新，AI 500ms/1s 周期复用，避免额外 IO）
             let mut last_charge_state = String::from("unknown");
             let mut last_ai_decision = Instant::now();
@@ -3824,7 +3827,8 @@ pub fn start_scheduler_thread(
 
                 // [ai] 慢速 AI 调度辅助层：按决策节拍运行（控制能力亮屏 500ms / 影子 1s / 息屏 5s）；
                 // 复用最新遥测、逐核负载、热保护与 FAS 缓存，不新建线程、不增加采样节点。
-                // 控制总闸由 AiRuntime 内部按 ai.yaml 决定；默认关闭，只写 devimp/ai_*.log。
+                // 控制总闸与目标白名单由 AiRuntime 内部按 ai.yaml/当前 active 消费者决定（缺省全关）；
+                // 当前测试版仅 CLG-EEM 受限控制观察，dev_record 开启时写 devimp/ai_*.log。
                 let now_ai = Instant::now();
                 let ai_interval = ai_runtime.decision_interval(is_screen_on);
                 if ai_runtime.active() && now_ai.saturating_duration_since(last_ai_decision) >= ai_interval {

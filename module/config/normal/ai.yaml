@@ -8,6 +8,10 @@
 ai:
   shadow_enabled: true
   control_enabled: true
+  # 能力预留接口：偏好偏移（-4=最省电，0=当前状态，+4=最佳性能）。
+  # 只影响 AI 受限偏置建议的方向与幅度（仍在 limits 与消费者硬钳制内），不绕过控制门/模式锁，不改 perf_ceil。
+  # 0 时与未引入该接口前逐位一致；后续外部能力可经 AiRuntime::set_preference_offset() 动态设置。
+  preference_offset: 0
   control_targets:
     # CLG-EEM：要求 CLG governor active；EEM 未接管时只下发 CLG，EEM 偏置清零。
     clg_eem: true
