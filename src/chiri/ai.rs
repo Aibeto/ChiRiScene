@@ -1620,6 +1620,7 @@ mod tests {
     #[test]
     fn embedded_config_enables_only_clg_eem_pilot() {
         let mut rt = runtime();
+        assert_eq!(rt.model_id(), "chiri-ai-v0.3-calibrated");
         assert!(rt.shadow_enabled());
         assert!(rt.control_enabled());
         assert_eq!(rt.preference_offset(), 0);
@@ -1777,7 +1778,7 @@ model:
         let v: serde_json::Value = serde_json::from_str(&line).expect("valid json");
         assert_eq!(v["v"], SCHEMA_VERSION);
         assert_eq!(v["ctl"], false);
-        assert_eq!(v["model"], "chiri-ai-v0.2-prior");
+        assert_eq!(v["model"], "chiri-ai-v0.3-calibrated");
         assert_eq!(v["pref"], 3);
         assert!(v["in"].is_object());
         assert!(v["f"].is_array());
@@ -2062,6 +2063,40 @@ model:
         let (_, y_game, _) = rt.infer(&game).unwrap();
         assert_ne!(y_idle, y_load);
         assert_ne!(y_load, y_game);
+    }
+
+    #[test]
+    fn calibrated_model_keeps_load_and_temperature_directions() {
+        let rt = runtime();
+        let base = base_input();
+        let (_, _, cool) = rt.infer(&base).unwrap();
+
+        let mut hot = base.clone();
+        hot.cpu_temp_c = Some(80.0);
+        hot.batt_temp_c = Some(45.0);
+        let (_, _, hot_result) = rt.infer(&hot).unwrap();
+        assert!(
+            hot_result.clg_up_threshold_delta > cool.clg_up_threshold_delta,
+            "hotter input should be less performance-biased on up_threshold"
+        );
+        assert!(
+            hot_result.clg_headroom_delta < cool.clg_headroom_delta,
+            "hotter input should be less performance-biased on headroom"
+        );
+
+        let mut load = base;
+        load.core_utils = vec![0.9; 8];
+        load.psi_cpu = 80.0;
+        load.gpu_busy = Some(80.0);
+        let (_, _, load_result) = rt.infer(&load).unwrap();
+        assert!(
+            load_result.clg_up_threshold_delta < cool.clg_up_threshold_delta,
+            "higher load should be more performance-biased on up_threshold"
+        );
+        assert!(
+            load_result.clg_headroom_delta > cool.clg_headroom_delta,
+            "higher load should be more performance-biased on headroom"
+        );
     }
 
     #[test]
