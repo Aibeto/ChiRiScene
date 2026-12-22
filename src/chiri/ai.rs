@@ -6,7 +6,8 @@
 //!   影子观察亮屏 1s、息屏 5s），不新增采样线程或 sysfs 采样节点。
 //!   当前权重是 v0.2 人工先验（非训练产物）：先收集影子数据；训练/回放评估完成前控制总闸保持关闭。
 //! - 输入：模式/前台/屏幕状态、温度/热 cap、PSI、GPU/电池、逐核 util、BPF 统计、FAS 控制器快照、CLG/Tuned 有效参数、
-//!   EEM 曲线与亲和配置、activity 覆盖开关、分簇负载、充放电状态与跨 tick 时间特征。
+//!   EEM 曲线与亲和配置（EEM 滞回只读配置基线，不读含 AI 偏置的 effective）、activity 覆盖开关、分簇负载、
+//!   充放电状态与跨 tick 时间特征。
 //! - 输出：7 个受限偏置（区间由 `normal/ai.yaml` 的 limits 与代码硬上限双重钳制），分别适配 CLG / Tuned / FAS / EEM：
 //!   CLG 只动 up_threshold / headroom / steady_decay_step；Tuned 只动 headroom / steady_decay_step；
 //!   FAS 只动有效 perf floor / 温度保护阈值；EEM 只动跨簇迁移滞回。**绝不改 perf_ceil**（保留随时到最高频的硬约束）。
@@ -1067,7 +1068,7 @@ fn sanitize_opt(v: Option<f32>) -> Option<f32> {
 // [runtime]
 
 /// 仅常规/特调/FAS 模式允许 AI 落地控制；硬锁与实验静态模式（vector/frozen/lab）不参与，避免绕过其锁定语义。
-fn mode_allows_ai_control(mode: &str) -> bool {
+pub(crate) fn mode_allows_ai_control(mode: &str) -> bool {
     !matches!(
         mode,
         "vector" | "frozen" | "contingency" | "babel" | "down" | "doze" | "scenemode"
@@ -1169,6 +1170,17 @@ impl AiRuntime {
         self.control_enabled() && !halted && screen_on
     }
 
+    /// 模式与运行态共同决定的本拍控制门；`observe()`、`apply_proposal_if_enabled()` 与
+    /// 调度线程的偏置清理共用同一判据，避免三处漂移。
+    pub(crate) fn control_gate_open_for_mode(
+        &self,
+        halted: bool,
+        screen_on: bool,
+        mode: &str,
+    ) -> bool {
+        self.control_gate_open(halted, screen_on) && mode_allows_ai_control(mode)
+    }
+
     pub(crate) fn control_enabled(&self) -> bool {
         self.cfg.control_enabled
     }
@@ -1219,8 +1231,7 @@ impl AiRuntime {
         halted: bool,
         screen_on: bool,
     ) -> Option<AiObservation> {
-        let control_gate_open =
-            self.control_gate_open(halted, screen_on) && mode_allows_ai_control(&input.mode);
+        let control_gate_open = self.control_gate_open_for_mode(halted, screen_on, &input.mode);
         let should_log = self.cfg.shadow_enabled || control_gate_open;
         if !should_log || self.model.is_none() {
             return None;
@@ -1363,7 +1374,7 @@ fn apply_proposal(
         fas_mgr.set_ai_bias(proposal.fas_bias());
         applied = true;
     }
-    if affinity_mgr.is_active() {
+    if affinity_mgr.is_active() && affinity_mgr.eem_active() {
         affinity_mgr.set_ai_eem_hysteresis_delta(proposal.eem_hysteresis_delta);
         applied = true;
     }
@@ -1383,10 +1394,7 @@ pub fn apply_proposal_if_enabled(
     fas_mgr: &mut FasManager,
     affinity_mgr: &mut AffinityManager,
 ) -> bool {
-    if !runtime.control_gate_open(halted, screen_on)
-        || !mode_allows_ai_control(mode)
-        || runtime.model.is_none()
-    {
+    if !runtime.control_gate_open_for_mode(halted, screen_on, mode) || runtime.model.is_none() {
         return false;
     }
     apply_proposal(proposal, cpu_governor, ak_governor, fas_mgr, affinity_mgr)
@@ -1803,6 +1811,10 @@ model:
         assert_eq!(rt.decision_interval(false), AI_SCREEN_OFF_INTERVAL);
         assert!(rt.control_gate_open(false, true));
         assert!(!rt.control_gate_open(false, false));
+        assert!(rt.control_gate_open_for_mode(false, true, "default"));
+        assert!(rt.control_gate_open_for_mode(false, true, "fas"));
+        assert!(!rt.control_gate_open_for_mode(false, true, "vector"));
+        assert!(!rt.control_gate_open_for_mode(false, true, "scenemode"));
     }
 
     #[test]

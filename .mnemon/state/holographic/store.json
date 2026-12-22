@@ -829,7 +829,7 @@
     },
     {
       "id": "holo-27af6893-6426-49ea-8658-af9b9a244c31",
-      "content": "ChiRi 慢速 AI 调度辅助层（2026-12-21 收口，影子优先）：代码 719a480/14bf59b，`src/chiri/ai.rs` + `normal/{ai,ai_model}.yaml`；schema 2 是人工先验 45→8→7 tanh MLP（非训练产物）。当前 `shadow_enabled=true`、`control_enabled=false`：CLG/Tuned/FAS/EEM 接线能力已具备但不得实际接管；总闸只能由 `AiRuntime` 内部推导，禁止外部 bool 绕过，`vector/frozen/contingency/babel/down/doze/scenemode` 拒绝。节拍=控制亮屏 500ms、影子亮屏 1s、息屏 5s；复用现有缓存、不新增采样线程；绝不改 `perf_ceil`/不直接写 sysfs，消费者二次钳制保留（CLG ≥0.05 间隔、FAS `temp_threshold=0` 强制零偏置且两路径 floor 同源、EEM 滞回 ±0.10、CLG/Tuned 新接管与重载清零）。日志 `devimp/ai_*.log` 为 JSONL schema 2，仅 `dev_record` 写；`f/y/p/ctl` 不得混淆，`ctl=false` 即未落地；特征/归一化变更须升 `SCHEMA_VERSION` 并同步模型与 02/03/05/07。真机与训练未验，启用控制须用户明确授权。",
+      "content": "ChiRi 慢速 AI 调度辅助层（2026-12-22 更新，影子优先）：代码 719a480/14bf59b，`src/chiri/ai.rs` + `normal/{ai,ai_model}.yaml`；schema 2 是人工先验 45→8→7 tanh MLP（非训练产物）。当前 `shadow_enabled=true`、`control_enabled=false`：CLG/Tuned/FAS/EEM 接线能力已具备但不得实际接管；总闸只能由 `AiRuntime` 内部推导，禁止外部 bool 绕过，`vector/frozen/contingency/babel/down/doze/scenemode` 拒绝。节拍=控制亮屏 500ms、影子亮屏 1s、息屏 5s；复用现有缓存、不新增采样线程；绝不改 `perf_ceil`/不直接写 sysfs，消费者二次钳制保留（CLG ≥0.05 间隔、FAS `temp_threshold=0` 强制零偏置且两路径 floor 同源、EEM 滞回 ±0.10）。2026-12-22 语义加固：AI 的 EEM 输入固定读 `cfg.affinity.eem_hysteresis` 配置基线，不读 effective，防自反馈；EEM AI 偏置在 affinity release、实际模式切换（含 FAS 延迟退出/回退）、息屏/禁控模式与控制门关闭时清零，EEM 未接管不下发；CLG/Tuned 新接管与重载仍清零。`normal/ai.yaml`、`ai_model.yaml` 已加入 `build.rs` 必需清单与 `xtask` BIN_ONLY。日志 `devimp/ai_*.log` JSONL schema 2，仅 `dev_record` 写；`f/y/p/ctl` 不得混淆，`ctl=false` 即未落地；特征/归一化变更须升 `SCHEMA_VERSION` 并同步模型与 02/03/05/07。2026-12-22 已离线核对 1222 包 5 份日志 43,226 条（解析错误 0、ctl=false 全量、p99 54µs）；旧日志无真实 FAS/软件温控，合并主线后真机未复验、未训练，启用控制须用户明确授权。",
       "category": "context",
       "tags": [
         "ai",
@@ -848,7 +848,7 @@
       "trustScore": 1,
       "importance": 5,
       "createdAt": "2026-12-20T18:24:04.028Z",
-      "updatedAt": "2026-12-20T18:24:04.028Z"
+      "updatedAt": "2026-12-22T02:13:07.785Z"
     }
   ]
 }

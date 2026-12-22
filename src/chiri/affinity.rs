@@ -1200,7 +1200,13 @@ impl AffinityManager {
         }
         self.eem_placement = want_eem;
         self.eem_hysteresis_base = cfg.eem_hysteresis;
-        self.eem_hysteresis = (cfg.eem_hysteresis + self.ai_eem_hysteresis_delta).clamp(0.0, 1.0);
+        if want_eem {
+            self.eem_hysteresis =
+                (cfg.eem_hysteresis + self.ai_eem_hysteresis_delta).clamp(0.0, 1.0);
+        } else {
+            // EEM 未接管时 AI 偏置不参与计算，也不得留到下一次重新开启 EEM 后突然生效。
+            self.clear_ai_eem_hysteresis_delta();
+        }
         self.eem_min_util_pct = cfg.eem_min_util_pct;
 
         let ranges = crate::common::chiri_core_ranges();
@@ -3546,6 +3552,11 @@ impl AffinityManager {
         self.applied_kind != KIND_NONE || self.lab_static_mode.is_some()
     }
 
+    /// EEM 是否处于可接管状态（配置开关与能量模型可用性同时成立）
+    pub fn eem_active(&self) -> bool {
+        self.eem_placement
+    }
+
     /// [ai] 下发 EEM 迁移滞回偏置（默认 0；仅控制总闸打开时调用）：只影响跨簇候选切换的保守程度，
     /// 钳在 ±0.10 内；下一次 apply 会以「配置原值 + 偏置」重算，不会累积。
     pub fn set_ai_eem_hysteresis_delta(&mut self, delta: f32) {
@@ -3563,8 +3574,16 @@ impl AffinityManager {
     }
 
     /// 当前生效的 EEM 滞回（含 AI 偏置；默认与配置值相同）
+    #[cfg(test)]
     pub fn effective_eem_hysteresis(&self) -> f32 {
         self.eem_hysteresis
+    }
+
+    /// [ai] 清零 EEM AI 偏置并恢复配置基线：release、模式切换、控制门关闭时调用，
+    /// 防止旧偏置跨会话残留；AI 特征输入应另取配置基线（`eem_hysteresis_base`），不得读 effective。
+    pub fn clear_ai_eem_hysteresis_delta(&mut self) {
+        self.ai_eem_hysteresis_delta = 0.0;
+        self.eem_hysteresis = self.eem_hysteresis_base.clamp(0.0, 1.0);
     }
 
     pub fn release(&mut self) {
@@ -3584,6 +3603,7 @@ impl AffinityManager {
     /// 释放（reason 按场景区分：常规收尾 "release"、总闸关闭 "disabled"），各恢复动作的帧由 write_cpuset_paths_items / restore_* /
     /// cleanup_thread 自落，这里补一条act=bind_release 汇总帧（result = 各线程恢复写入的首个失败 errno，全成功 ok）
     fn release_impl(&mut self, reason: &str) {
+        self.clear_ai_eem_hysteresis_delta();
         let tids: Vec<i32> = self.threads.keys().copied().collect();
         let err = self.cleanup_threads(&tids, reason);
         if let Some(snap) = self.snapshot.take() {
@@ -3713,6 +3733,37 @@ mod tests {
         mgr.bitwidth_aware = true;
         mgr.aarch32_clusters = vec!["little".to_string()];
         mgr
+    }
+
+    #[test]
+    fn ai_eem_hysteresis_keeps_baseline_and_clears_on_release() {
+        let mut mgr = eem_test_manager();
+        mgr.eem_hysteresis_base = 0.15;
+        mgr.eem_hysteresis = 0.15;
+        assert!((mgr.eem_hysteresis_base - 0.15).abs() < 1e-6);
+
+        mgr.set_ai_eem_hysteresis_delta(0.05);
+        assert!((mgr.effective_eem_hysteresis() - 0.20).abs() < 1e-6);
+        // AI 特征输入读配置基线，不能被自己上一拍的偏置污染。
+        assert!((mgr.eem_hysteresis_base - 0.15).abs() < 1e-6);
+
+        mgr.release();
+        assert_eq!(mgr.ai_eem_hysteresis_delta, 0.0);
+        assert!((mgr.effective_eem_hysteresis() - 0.15).abs() < 1e-6);
+        assert!((mgr.eem_hysteresis_base - 0.15).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ai_eem_hysteresis_clear_restores_configured_baseline() {
+        let mut mgr = eem_test_manager();
+        mgr.eem_hysteresis_base = 0.20;
+        mgr.eem_hysteresis = 0.20;
+        mgr.set_ai_eem_hysteresis_delta(-0.10);
+        assert!((mgr.effective_eem_hysteresis() - 0.10).abs() < 1e-6);
+
+        mgr.clear_ai_eem_hysteresis_delta();
+        assert_eq!(mgr.ai_eem_hysteresis_delta, 0.0);
+        assert!((mgr.effective_eem_hysteresis() - 0.20).abs() < 1e-6);
     }
 
     /// P1 EEM 回执：真实预提交后，ELF32/AArch32 预检拒绝必须回滚 Entry + 累加 fail_streak，

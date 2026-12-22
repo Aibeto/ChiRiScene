@@ -357,6 +357,8 @@ fn assert_required_configs() {
         "normal/tuned_profiles.yaml",
         "normal/scenemode.yaml",
         "normal/fas.yaml",
+        "normal/ai.yaml",
+        "normal/ai_model.yaml",
         "rhine-init.yaml",
         "i18n/zh.ftl",
         "i18n/en.ftl",

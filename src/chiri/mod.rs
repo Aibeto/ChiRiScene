@@ -2253,6 +2253,10 @@ fn apply_affinity_and_corectl(
     core_utils: &[f32],
     scene_mode_active: bool,
 ) {
+    // 控制门在息屏或禁控模式下关闭时，EEM 旧 AI 偏置不得继续带入下一会话。
+    if !screen_on || !crate::chiri::ai::mode_allows_ai_control(mode) {
+        affinity.clear_ai_eem_hysteresis_delta();
+    }
     // 实验室静态分组模式（contingency/babel）：停线程迁移、按模式写组级 cpus；governor/GPU 由调用方 sync（sync_lab_governor_gpu）
     // 周期重入即纠偏（框架写回的 top-app/foreground 会被重写），core_ctl 交回系统（NONE）
     if mode == "contingency" || mode == "babel" {
@@ -3490,6 +3494,7 @@ pub fn start_scheduler_thread(
                             fas_mgr.deactivate_all();
                             fas_affinity_hook(&mut affinity_mgr, &mut corectl_mgr, false, 0);
                             *mode_clone.lock().unwrap() = "default".to_string();
+                            affinity_mgr.clear_ai_eem_hysteresis_delta();
                             crate::logger::set_diag_mode("default");
                             mode_file.write("default");
                             if !cpu_governor.is_active()
@@ -3515,6 +3520,7 @@ pub fn start_scheduler_thread(
                         confirmed_window_focus = None;
                         if let Some(mode) = pending_mode_after_fas.take() {
                             *mode_clone.lock().unwrap() = mode.clone();
+                            affinity_mgr.clear_ai_eem_hysteresis_delta();
                             crate::logger::set_diag_mode(&mode);
                             mode_file.write(&mode);
                             // governor/GPU：目标若是 contingency/babel 则接管，否则恢复
@@ -3573,6 +3579,7 @@ pub fn start_scheduler_thread(
                         fas_mgr.deactivate_all();
                         fas_affinity_hook(&mut affinity_mgr, &mut corectl_mgr, false, 0);
                         *mode_clone.lock().unwrap() = "default".to_string();
+                        affinity_mgr.clear_ai_eem_hysteresis_delta();
                         crate::logger::set_diag_mode("default");
                         mode_file.write("default");
                         log::warn!("{}", t("scheduler-fas-switch-off"));
@@ -3634,6 +3641,7 @@ pub fn start_scheduler_thread(
                                                 pending_mode_after_fas = None;
                                                 fas_mgr.set_frame_feedback_enabled(is_screen_on);
                                                 *mode_clone.lock().unwrap() = "fas".to_string();
+                                                affinity_mgr.clear_ai_eem_hysteresis_delta();
                                                 crate::logger::set_diag_mode("fas");
                                                 mode_file.write("fas");
                                                 fas_affinity_hook(&mut affinity_mgr, &mut corectl_mgr, true,
@@ -3691,6 +3699,7 @@ pub fn start_scheduler_thread(
                                         pending_mode_after_fas = None;
                                         fas_mgr.set_frame_feedback_enabled(is_screen_on);
                                         *mode_clone.lock().unwrap() = "fas".to_string();
+                                        affinity_mgr.clear_ai_eem_hysteresis_delta();
                                         crate::logger::set_diag_mode("fas");
                                         mode_file.write("fas");
                                         fas_affinity_hook(&mut affinity_mgr, &mut corectl_mgr, true,
@@ -3835,7 +3844,8 @@ pub fn start_scheduler_thread(
                             ),
                             crate::chiri::energy_model::available(),
                             cfg.affinity.eem_placement,
-                            affinity_mgr.effective_eem_hysteresis(),
+                            // 模型输入只读配置基线，不读含 AI 偏置的 effective，避免控制开启后自反馈。
+                            cfg.affinity.eem_hysteresis,
                             cfg.affinity.eem_min_util_pct,
                         )
                     };
@@ -3899,6 +3909,9 @@ pub fn start_scheduler_thread(
                             .as_ref()
                             .is_some_and(|o| !o.is_empty()),
                     };
+                    if !ai_runtime.control_gate_open_for_mode(halted, is_screen_on, &ai_mode) {
+                        affinity_mgr.clear_ai_eem_hysteresis_delta();
+                    }
                     if let Some(obs) = ai_runtime.observe(ai_input, halted, is_screen_on)
                         && obs.control_gate_open
                     {
@@ -4212,6 +4225,7 @@ pub fn start_scheduler_thread(
                                     pending_mode_after_fas = None;
                                     fas_affinity_hook(&mut affinity_mgr, &mut corectl_mgr, false, 0);
                                     *mode_clone.lock().unwrap() = "default".to_string();
+                                    affinity_mgr.clear_ai_eem_hysteresis_delta();
                                     crate::logger::set_diag_mode("default");
                                     mode_file.write("default");
                                     let configuration = config_clone.read().unwrap();
@@ -4265,6 +4279,7 @@ pub fn start_scheduler_thread(
 
                             *current_mode_lock = mode.clone();
                             drop(current_mode_lock);
+                            affinity_mgr.clear_ai_eem_hysteresis_delta();
 
                             crate::logger::set_diag_mode(&mode);
                             crate::logger::main_event(

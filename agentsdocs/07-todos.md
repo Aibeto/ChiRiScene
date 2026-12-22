@@ -13,7 +13,7 @@
 > 输入：`devimpbin/logd_1221-021905.tar`（ChiRiScene #7 / 70000，21 个 daemon 周期、183,395
 > status 行、16,517 条 FPS）与 `devimpbin/logd_1222-011534.tar`（#7 / 70002，5 周期、43,788
 > status 行、0 条 FPS），均 SM8550 / PHB110。证据与回退见
-> `.dsh/docs/2026-12-22-devimp-1221-1222调度复核.md`；未读取任何 `ai_*` 日志。
+> `.dsh/docs/2026-12-22-devimp-1221-1222调度复核.md`；其中 1222 包的 5 份 `ai_*` 日志已在下方 AI 小节单独离线核对（见 `.dsh/docs/2026-12-22-logd_1222-011534-分析.md`）。
 
 - [x] **FAS 激活 raw 前门（已修）**：1222 包 KLBQM 14:35:52 AppDetect 已判 `reduce -> fas`，但四个激活入口
   都要求未过滤的 `raw_foreground == package`，调度器全程未激活，1391s 仍为 `mode=reduce`（6.59W）。
@@ -146,11 +146,12 @@
 
 > 实现与契约见 `agentsdocs/03-chiri.md`「慢速 AI 调度辅助层」与 `agentsdocs/02-convention.md` 同名小节；代码收口在 `719a480`、`14bf59b`。默认 `normal/ai.yaml`: `shadow_enabled: true` / `control_enabled: false`；模型 `chiri-ai-v0.2-prior` 是人工先验，schema 2（45→8→7 tanh MLP），尚未训练。控制链路 CLG/Tuned/FAS/EEM 已接线并有单测，但当前运行禁止实际接管。
 
-- [x] **离线收口**：模型校验、充放电特征过滤、Package/模式切换历史换代、内部总闸、禁控模式、双层钳制、FAS 两路径 floor 一致、CLG Worker 刷新、日志 JSONL 与 500ms 控制节拍均有单测；`YUMI_SKIP_EBPF=1 cargo test -p chiri --offline` = 359 passed / 1 ignored；真机未验。
-- [ ] **真机影子验收（控制保持关闭）**：部署后确认启动日志含 `model=chiri-ai-v0.2-prior schema=2 shadow=true control=false`，`devimp/ai_<MMDD-HHmmss>.log` 首行 schema 2 且逐行 JSONL 可解析；亮屏约 1s、息屏约 5s、`ctl` 恒 `false`；充电/未知态功率特征归零；切换 App/模式后历史换代；CLG/Tuned/FAS/EEM 的实际偏置仍为 0、无 AI 引发的 sysfs 写与行为变化；覆盖热、FAS、息屏、DOWN。真机未验前不得声称运行时收益或控制效果。
+- [x] **离线收口**：模型校验、充放电特征过滤、Package/模式切换历史换代、内部总闸、禁控模式、双层钳制、FAS 两路径 floor 一致、CLG Worker 刷新、日志 JSONL 与 500ms 控制节拍均有单测；`YUMI_SKIP_EBPF=1 cargo test -p chiri --offline` = 365 passed / 1 ignored；真机未验。
+- [x] **控制语义加固（2026-12-22，已落地）**：AI 特征输入改读 `cfg.affinity.eem_hysteresis` 配置基线，避免控制开启后读取自身 EEM 偏置形成自反馈；`AffinityManager` 新增 EEM 偏置清零并在 release、实际模式切换（含 FAS 延迟退出/回退）、息屏/禁控模式、控制门关闭时复位到配置基线，EEM 未接管时不下发；补 EEM 基线/释放/清零单测。
+- [ ] **真机影子验收（控制保持关闭）**：2026-12-22 已离线核对 1222 包 5 份 `ai_*.log` 共 43,226 条 schema 2 JSONL（解析错误 0、`ctl=false` 全量、7 个建议在限额、推理 p99 54µs），但未覆盖真实 FAS 会话与开启软件温控，且合入主线 `077142f` 后尚未真机复验。部署后仍需确认启动日志含 `model=chiri-ai-v0.2-prior schema=2 shadow=true control=false`，亮屏约 1s/息屏约 5s、`ctl` 恒 `false`、充电/未知态功率特征归零、切换 App/模式后历史换代、所有消费者实际偏置为 0 且无 AI 引发的 sysfs 写；覆盖热、FAS、息屏、DOWN。真机未验前不得声称运行时收益或控制效果。
 - [ ] **离线回放与权重训练**：只用同 SoC/版本/`schema=2` 且 `model` 一致的数据，以 `f`（或 `in`+同版历史重建）做离线回放；训练/校准输出权重，保留 7 个输出的边界与符号语义。若特征顺序/归一化变化，先递增 `SCHEMA_VERSION` 并同步 `ai_model.yaml`、03/05 文档；训练产物落地前不得把 `v0.2-prior` 称为「训练模型」。
 - [ ] **启用控制的前置（未授权）**：必须由用户明确要求，先完成离线回放/风险评估并定义可观测触发条件与字段级回退（`control_enabled=false` 重新构建）；不得做同版本并行/交错 A/B，优先离线重放与同版本影子观察，再考虑同场景跨版本观察。启用后验证 500ms 节拍，且仍须拒绝 `vector/frozen/contingency/babel/down/doze/scenemode`、不改 `perf_ceil`。
-- [ ] **配置打包审计**：`normal/ai.yaml` 与 `normal/ai_model.yaml` 当前由 `include_dir!` 编译期嵌入且运行时不读磁盘，但尚未加入 `xtask` 的 `BIN_ONLY` 删除列表或 `build.rs` 必需文件清单；发版前决定是否按其它 binary-only 配置处理，并保持缺失时 fail-closed 语义。
+- [x] **配置打包审计（已落地）**：`normal/ai.yaml` 与 `normal/ai_model.yaml` 已加入 `build.rs::assert_required_configs()` 必需清单（源码缺失直接编译失败），并加入 `xtask` 的 `BIN_ONLY` 删除列表（模块包不再暴露磁盘副本，运行时只读编译期嵌入内容；解析失败仍 fail-closed）。
 
 ### 待办（性能与探针）
 
