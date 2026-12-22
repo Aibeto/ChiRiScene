@@ -639,7 +639,15 @@ impl FpsManager {
     /// 帧静默检测：探针在挂但 `FRAME_SILENT_WARN_AFTER` 内无任何 ring 事件即 WARN（翻转沿只打一次），恢复供帧时打 INFO 复位
     /// uprobe 挂错符号 / 内核 uprobe→BPF 传递失效时「attach 成功零帧」由此显性化，否则挂载日志齐全但全程 0 帧事件、daemon.log 无任何告警
     fn check_frame_silent(&mut self) {
-        if !self.has_active_probe() {
+        // 仅对 FAS 帧反馈探针报静默：播放态旁路（source.frame_feedback=false）在静态页/暂停时本就无帧，
+        // FAS 未激活时把它报成「FAS 转开环」是假告警，也不产生任何调度动作。
+        if !self.has_active_probe()
+            || !self
+                .states
+                .values()
+                .any(|state| state.source.frame_feedback)
+        {
+            self.frame_silent_warned = false;
             return;
         }
         let silent = self

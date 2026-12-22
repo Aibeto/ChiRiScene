@@ -10,6 +10,9 @@ use crate::common::CoreGroup;
 use crate::utils::{FastReader, SysPathExist};
 use log::{debug, error, info, warn};
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
+use std::ops::Deref;
+use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -744,8 +747,71 @@ fn logged_write(path: &str, val: &str) -> std::io::Result<()> {
     res
 }
 
+const THREAD_COMM_INLINE_MAX: usize = 16;
+
+/// `/proc/<tid>/stat` 的线程名：Linux task comm 常规 ≤16 字节，绝大多数命中内联分支零堆分配；
+/// 超长夹具走 overflow 保留完整原文，避免改变旧 `read_to_string` 的语义。
+#[derive(Debug)]
+pub struct ThreadComm {
+    inline: [u8; THREAD_COMM_INLINE_MAX],
+    len: u8,
+    overflow: Option<Box<str>>,
+}
+
+impl ThreadComm {
+    fn from_bytes(raw: &[u8]) -> Option<Self> {
+        let text = std::str::from_utf8(raw).ok()?;
+        if raw.len() <= THREAD_COMM_INLINE_MAX {
+            let mut inline = [0u8; THREAD_COMM_INLINE_MAX];
+            inline[..raw.len()].copy_from_slice(raw);
+            Some(Self {
+                inline,
+                len: raw.len() as u8,
+                overflow: None,
+            })
+        } else {
+            Some(Self {
+                inline: [0u8; THREAD_COMM_INLINE_MAX],
+                len: 0,
+                overflow: Some(text.into()),
+            })
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        match &self.overflow {
+            Some(text) => text,
+            None => {
+                // 构造时已用 str::from_utf8 校验前 len 字节
+                unsafe { std::str::from_utf8_unchecked(&self.inline[..self.len as usize]) }
+            }
+        }
+    }
+
+    pub fn into_string(self) -> String {
+        match self.overflow {
+            Some(text) => text.into_string(),
+            None => self.as_str().to_owned(),
+        }
+    }
+}
+
+impl Deref for ThreadComm {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for ThreadComm {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
 pub struct ThreadSample {
-    pub comm: String,
+    pub comm: ThreadComm,
     pub ticks: u64,
     /// /proc stat 第 22 字段，仅供失败退避的线程身份核验
     pub starttime: Option<u64>,
@@ -753,13 +819,48 @@ pub struct ThreadSample {
     pub processor: i32,
 }
 
-/// 单线程 stat 采样（快照取数复用）
-pub fn sample_one_tid(tid: i32) -> Option<ThreadSample> {
-    let text = std::fs::read_to_string(format!("/proc/{tid}/stat")).ok()?;
-    // comm 以首 '(' 与末 ')' 定界：comm 自身可含 '(' / 空格，闭侧必须 rfind，从下标 1 切会把 tid 尾部混进 comm，白名单/黑名单全等匹配恒不命中
-    let open = text.find('(')?;
-    let close = text.rfind(')')?;
-    let rest = &text[close + 1..];
+/// 构造 `/proc/<tid>/stat` 路径到栈缓冲，避免每线程采样都分配一份 String。
+fn thread_stat_path(tid: i32, buf: &mut [u8; 32]) -> Option<&[u8]> {
+    if tid <= 0 {
+        return None;
+    }
+    let mut value = tid as u32;
+    let mut digits = [0u8; 10];
+    let mut digits_len = 0usize;
+    loop {
+        digits[digits_len] = b'0' + (value % 10) as u8;
+        digits_len += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    const PREFIX: &[u8] = b"/proc/";
+    const SUFFIX: &[u8] = b"/stat";
+    let total = PREFIX.len() + digits_len + SUFFIX.len();
+    if total > buf.len() {
+        return None;
+    }
+    buf[..PREFIX.len()].copy_from_slice(PREFIX);
+    let mut cursor = PREFIX.len();
+    for digit in digits[..digits_len].iter().rev() {
+        buf[cursor] = *digit;
+        cursor += 1;
+    }
+    buf[cursor..cursor + SUFFIX.len()].copy_from_slice(SUFFIX);
+    Some(&buf[..total])
+}
+
+/// 解析 `/proc/<tid>/stat` 字节：comm 以首 '(' 与末 ')' 定界（comm 自身可含括号/空格），
+/// 单次遍历同时取 utime/stime、starttime、processor 与字段总数；comm 常规走内联缓冲不分配。
+fn parse_thread_stat_bytes(bytes: &[u8]) -> Option<ThreadSample> {
+    let open = bytes.iter().position(|&b| b == b'(')?;
+    let close = bytes.iter().rposition(|&b| b == b')')?;
+    if close <= open {
+        return None;
+    }
+    let comm = ThreadComm::from_bytes(&bytes[open + 1..close])?;
+    let rest = std::str::from_utf8(&bytes[close + 1..]).ok()?;
     // 单次遍历同时取 utime/stime（`)` 后第 11/12 字段 0 基）、processor（第 36 段）与字段总数，避免 collect 成 Vec 的整段分配
     let mut utime: Option<u64> = None;
     let mut stime: Option<u64> = None;
@@ -781,11 +882,37 @@ pub fn sample_one_tid(tid: i32) -> Option<ThreadSample> {
     }
     let ticks: u64 = utime.unwrap_or(0) + stime.unwrap_or(0);
     Some(ThreadSample {
-        comm: text[open + 1..close].to_string(),
+        comm,
         ticks,
         starttime,
         processor: processor.unwrap_or(-1),
     })
+}
+
+/// 单线程 stat 采样（快照取数复用）：路径/读取缓冲/comm 全部内联，避免每 TID 多次堆分配。
+pub fn sample_one_tid(tid: i32) -> Option<ThreadSample> {
+    let mut path_buf = [0u8; 32];
+    let path_bytes = thread_stat_path(tid, &mut path_buf)?;
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(path_bytes));
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 512];
+    let mut len = 0usize;
+    loop {
+        match file.read(&mut buf[len..]) {
+            Ok(0) => return parse_thread_stat_bytes(&buf[..len]),
+            Ok(read) => {
+                len += read;
+                if len == buf.len() {
+                    // 常规 stat 行远短于 512B；超长 comm 等极端输入保底走完整读取。
+                    let mut overflow = buf.to_vec();
+                    file.read_to_end(&mut overflow).ok()?;
+                    return parse_thread_stat_bytes(&overflow);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
 }
 
 fn clk_tck() -> f32 {
@@ -1928,8 +2055,8 @@ impl AffinityManager {
                             // 新增线程才读 stat（判关键线程 / 建档 ticks + comm 缓存）
                             if fresh || st.last_ticks == 0 {
                                 if let Some(s) = sample_one_tid(tid) {
-                                    st.is_key = is_key_thread(tid, fg_pid, &s.comm);
-                                    st.comm = s.comm;
+                                    st.is_key = is_key_thread(tid, fg_pid, s.comm.as_str());
+                                    st.comm = s.comm.into_string();
                                     st.last_ticks = s.ticks;
                                     st.last_sample = now;
                                     st.starttime = s.starttime;
@@ -2318,7 +2445,7 @@ impl AffinityManager {
                         let Some(s) = sample_one_tid(*tid) else {
                             continue;
                         };
-                        if crate::common::is_affinity_blacklisted(&s.comm) {
+                        if crate::common::is_affinity_blacklisted(s.comm.as_str()) {
                             continue;
                         }
                         // 进程级黑名单：首见读一次并缓存
@@ -2338,7 +2465,14 @@ impl AffinityManager {
                                 let pid = read_tgid(*tid).unwrap_or(0);
                                 if elf32 && crate::logger::diag_active() {
                                     crate::logger::aff_action(
-                                        "elf32", pid, *tid, "-", &s.comm, *group, "32", "ok",
+                                        "elf32",
+                                        pid,
+                                        *tid,
+                                        "-",
+                                        s.comm.as_str(),
+                                        *group,
+                                        "32",
+                                        "ok",
                                         "bitwidth",
                                     );
                                 }
@@ -2347,7 +2481,7 @@ impl AffinityManager {
                                     ThreadState {
                                         pid,
                                         is_fg: false,
-                                        comm: s.comm,
+                                        comm: s.comm.into_string(),
                                         is_key: false,
                                         home: -1,
                                         promoted: false,
@@ -3737,5 +3871,22 @@ mod tests {
         let e = mgr.eem.entry(7).expect("engine entry");
         assert_eq!(e.fail_streak, 1);
         assert_eq!(e.window, applied, "拒绝必须回滚锚点");
+    }
+
+    #[test]
+    fn thread_stat_parser_handles_parentheses_and_maps_fields() {
+        let mut fields = vec!["0".to_string(); 40];
+        fields[0] = "R".to_string();
+        fields[11] = "123".to_string(); // utime
+        fields[12] = "45".to_string(); // stime
+        fields[19] = "789".to_string(); // starttime
+        fields[36] = "5".to_string(); // processor
+        let line = format!("4242 (my (proc)) {}\n", fields.join(" "));
+        let sample = parse_thread_stat_bytes(line.as_bytes()).expect("valid stat fixture");
+        assert_eq!(sample.comm.as_str(), "my (proc)");
+        assert_eq!(sample.ticks, 168);
+        assert_eq!(sample.starttime, Some(789));
+        assert_eq!(sample.processor, 5);
+        assert!(parse_thread_stat_bytes(b"4242 (short) R 0\n").is_none());
     }
 }

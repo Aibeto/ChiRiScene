@@ -8,6 +8,42 @@
 >
 > **2026-10-20 二次整理**：本文件只留「还没做 / 等拍板」的条目。已完成项、机制说明、硬件基线、环境限制、定案记录已移到对应子块——FAS 机制与定案见 `03-chiri.md`，禁令与教训见 `04-hard-lessons.md`，历史快照判读口径见 `05-maint.md`，内核 / DT 基线与 dtsi 对账见 `06-kernel.md`，构建与本地验证环境见 `01-overview.md`，`soc.yaml` 与前沿表的生成口径见 `02-convention.md`。
 
+### 2026-12-22 两包日志复核（已落地，待真机复核）
+
+> 输入：`devimpbin/logd_1221-021905.tar`（ChiRiScene #7 / 70000，21 个 daemon 周期、183,395
+> status 行、16,517 条 FPS）与 `devimpbin/logd_1222-011534.tar`（#7 / 70002，5 周期、43,788
+> status 行、0 条 FPS），均 SM8550 / PHB110。证据与回退见
+> `.dsh/docs/2026-12-22-devimp-1221-1222调度复核.md`；未读取任何 `ai_*` 日志。
+
+- [x] **FAS 激活 raw 前门（已修）**：1222 包 KLBQM 14:35:52 AppDetect 已判 `reduce -> fas`，但四个激活入口
+  都要求未过滤的 `raw_foreground == package`，调度器全程未激活，1391s 仍为 `mode=reduce`（6.59W）。
+  已移除四处 raw 前门，保留过滤快照、白名单、owner/starttime 与冷却；raw 只用于窗口焦点核验。
+- [x] **原生档回摆与降档加速反降频（已修）**：1221 包 silverpalace 722 次切档（相邻切档 30s 内
+  `A→B→A` 回摆 478 次），KLBQM 291 次切档（30s 内回摆 239 次）；全包 1771 条 `降档加速`
+  有 873 条是 `P 1.00 -> 0.90`（KLBQM 405 条中 135 条）。已加 `native_gear_lock`：
+  原生档确认后普通升档须长窗 `>= next-10` 且短窗 `>= next-5`，低性能启发式升档禁用，显著超帧仍可
+  快速升档；降档加速只在目标 perf 严格高于当前值时启动。
+- [x] **卡拉彼丘低帧率证据补齐**：1221 四个 KLBQM 会话共 4,594 条 status、3,730 条有效 FPS；
+  各会话 `<60` 秒数为 435/631、166/350、267/538、887/2211，合计 1,755（47.1%），高帧段约
+  85–90 fps、低帧段中位约 45.5 fps、最低 21.6 fps，伴随大量 `45↔60` 切档。1222 KLBQM 1391s
+  停在 `reduce` 且 FPS 全空，24,126 tick 中 `max_util=1.0` 为 284/315/2,032、`hz_hold` 为
+  76/177/89。此前“未发现卡拉彼丘掉帧”的结论已撤回；无法仅凭 status 区分游戏限帧与算力不足。
+- [x] **QQ Activity boost 长驻（已收紧）**：1222 包 QQ `SplashActivity` 占 boost 时长 99%，同 activity
+  放电均值 boost 4.99W / default 3.49W；离线模型把 306 段 / 3172s boost 按 10s TTL 收紧至约 1475s。
+  `activity_boost_ttl_secs` 已由 30 改为 10；这是模型折算，不是整机实测功耗。
+- [x] **FAS governor 单写（已收口）**：删除 `PolicyController.orig_governor`、`policy_mgmt` 的重复
+  governor 读写及两条废弃 i18n；`GovernorGuard` 独占快照/切 performance/恢复，频率 reset 仍先于
+  governor release。补充 `fps_monitor` 静默告警门控：播放态旁路不再误报「FAS 转开环」。
+- [x] **采样热路径减分配（已落地）**：`/proc/<tid>/stat` 改栈路径、512B 读缓冲与内联 `ThreadComm`
+  （超长才堆分配）；`snapshot_procs` 轮换复用 HashMap，避免每秒重建。采样频率、候选/字段数不减。
+- [ ] **真机验收**：① 1222 KLBQM 类会话在 AppDetect `reduce -> fas` 后同秒级由 Scheduler 激活，不再
+  长时间滞留 `mode=reduce`；② KLBQM 同场景观察有效 FPS 的 `<60` 占比、最长低帧段与 `45↔60/90`
+  切档次数，30/45/60 原生档不再因弱帧率噪声回摆、真实高帧证据仍能升档，`降档加速` 无 `new <= old`；
+  ③ QQ Splash 约 10s 后 `boost -> default` 且不反复切回，同场景记录
+  `batt_power_w` 与帧间隔（不做 A/B）；④ `@S build` / `selfcost-build/2` 报告 p95/max、wall 与
+  `tid_stat` 占比，并核验字段数和采样频率不减；⑤ `daemon.log` 的 governor 切换/恢复均来自
+  `GovernorGuard`，无 performance 残留或重复告警。任一失败按工作日志的字段级回退处理。
+
 ### 2026-12-10 四包调度复核（已落地，待真机复核）
 
 > 输入：`logd_1127-031151` / `logd_1129-001701` / `logd_1202-203758` / `logd_1210-164835`。四包均为
@@ -37,7 +73,7 @@
 - **Activity boost 长驻（已改，待真机）**：1210 `com.tencent.mobileqq/.activity.SplashActivity`
   261,931 tick、29.85 Wh，Splash 键覆盖整段会话而非启动页；旧条目的“无法判定是否省电”已不成立。
   新增 `rules.yaml:activity_boost_ttl_secs: 30`，只约束 activity 层 boost，到期回退包名/全局；
-  包名级 boost 不受影响。回退 = 字段改 0（`app_detect.rs` 已按 0 = 旧行为）。
+  包名级 boost 不受影响。**2026-12-22 已按两包证据收紧到 10s**，见上节；回退 = 改回 30 或 0。
 - **息屏门槛（已改，待真机）**：1210 的 328 个亮→灭窗口里，息屏时长中位 70s、p75 206s，
   仅 2.1% 达到旧 `scene_mode_delay_secs=3000`；1202 `com.android.bluetooth` 10% 能量、
   1129 该包 57.6% 样本在息屏。SM8550 改为 120s；scenemode 进入次数/亮屏恢复时延待真机复核。
@@ -48,7 +84,7 @@
   仍靠 scenemode。
 
 - [ ] **上机验收**：① `设置游戏` 的 `目标=` 应为 60（高刷游戏凭帧证据再升档）；② 60→120
-  配对不再出现（允许 60→90→120）；③ QQ Splash 首前台约 30s 后 `boost -> default` 一次且不抖动；
+  配对不再出现（允许 60→90→120）；③ QQ Splash 首前台约 10s 后 `boost -> default` 一次且不抖动；
   ④ `dvpower` 的 QQ boost 段 avg W / Wh 下降；⑤ `scheduler-doze` 在 120s 后进入、亮屏恢复时延
   <250ms；⑥ 通话 Oplus activity 的 `reason/decision` 不再靠 `.InCallActivity`。任一项失败按上述
   字段级回退，并保留 `devimpbin/_analysis/*/hotspots.txt` 对照。

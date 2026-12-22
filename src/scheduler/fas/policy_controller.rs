@@ -54,10 +54,6 @@ pub struct PolicyController {
     verify_read_failed: bool,
 
     pub ignore_write: bool,
-
-    /// 接管前该 policy 的原始 governor（load_policies 快照）
-    /// FAS 接管期间改写为 performance 配合 min=max 锁频，退出必须恢复，否则性能模式泄漏到 CLG/akmode/系统调频
-    orig_governor: Option<String>,
 }
 
 impl PolicyController {
@@ -70,7 +66,6 @@ impl PolicyController {
         policy_id: usize,
         cluster_profile: ClusterProfile,
         current_freq: u32,
-        orig_governor: Option<String>,
         verify_interval_secs: u32,
     ) -> Self {
         let freq_min = *available_freqs.first().unwrap_or(&0) as f32;
@@ -113,7 +108,6 @@ impl PolicyController {
             qos_clamp_warned: false,
             verify_read_failed: false,
             ignore_write: false,
-            orig_governor,
         }
     }
 
@@ -378,34 +372,6 @@ impl PolicyController {
         self.qos_clamped_since = None;
         self.qos_clamp_warned = false;
         self.verify_read_failed = false;
-        // 恢复接管前的 governor：performance 泄漏到 CLG/akmode/系统调频会让功耗停在性能拉满档
-        if let Some(gov) = self.orig_governor.clone() {
-            // 快照本身是 performance 说明它取自 GovernorGuard 已切 performance 之后（快照必须早于
-            // load_policies），照写回去等于把 performance 泄漏持久化：改为回落到该 policy 的默认选型
-            let gov = if gov.trim() == "performance" {
-                let fallback = crate::common::cpu_governor_for_policy(self.policy_id as i32);
-                warn!(
-                    "{}",
-                    t_with_args(
-                        "fas-governor-reset-performance",
-                        &fluent_args!(
-                            "pid" => self.policy_id.to_string(),
-                            "governor" => fallback.clone()
-                        )
-                    )
-                );
-                fallback
-            } else {
-                gov
-            };
-            let _ = crate::utils::write_sysfs(
-                &format!(
-                    "/sys/devices/system/cpu/cpufreq/policy{}/scaling_governor",
-                    self.policy_id
-                ),
-                &gov,
-            );
-        }
     }
 }
 
@@ -455,7 +421,6 @@ mod tests {
             0,
             ClusterProfile::default(),
             current_freq,
-            None,
             1,
         )
     }

@@ -57,6 +57,9 @@ pub struct FasController {
     /// 上次降档时刻：距上次超过 `DOWNGRADE_BACKOFF_RESET` 视为新一轮降档，退避计数归 1
     pub(super) last_downgrade_at: Option<Instant>,
     pub(super) stable_gear_frames: u32,
+    /// 最近一次经原生档识别确认的目标档；只有真实接近更高档的帧率证据才允许离开它。
+    /// None = 未锁定（普通 PID/齿轮切换状态）；Some(g) = 当前 g 档由游戏原生自锁确认。
+    pub(super) native_gear_lock: Option<f32>,
     /// 开环（load-only）告警现行态：true = 已在开环，翻转沿只打一次
     pub(super) load_only_warned: bool,
 
@@ -144,6 +147,7 @@ impl FasController {
             last_downgrade_from_fps: 0.0,
             last_downgrade_at: None,
             stable_gear_frames: 0,
+            native_gear_lock: None,
             load_only_warned: false,
             downgrade_boost_active: false,
             downgrade_boost_remaining: 0,
@@ -412,6 +416,7 @@ impl FasController {
     /// 通知 FAS 当前前台游戏变化，按 per-app profile 切换齿轮与 margin
     pub fn set_game(&mut self, _pid: i32, package: &str) {
         self.current_package = package.to_string();
+        self.native_gear_lock = None;
         let profile = self.cfg.per_app_profiles.get(package).cloned();
         if let Some(ref p) = profile {
             if let Some(m) = p.fps_margin {
@@ -501,6 +506,7 @@ impl FasController {
         self.last_downgrade_from_fps = 0.0;
         self.last_downgrade_at = None;
         self.stable_gear_frames = 0;
+        self.native_gear_lock = None;
         self.load_only_warned = false;
         self.downgrade_boost_active = false;
         self.downgrade_boost_remaining = 0;
@@ -538,7 +544,6 @@ pub(crate) mod tests {
             0,
             ClusterProfile::default(),
             500,
-            None,
             1,
         ));
         controller.policies[0].cpu_ids = vec![0];
@@ -675,6 +680,119 @@ pub(crate) mod tests {
                 "60→120 without >=110fps evidence must remain blocked"
             );
         }
+    }
+
+    #[test]
+    fn native_gear_lock_blocks_weak_reupgrade_until_strong_frames() {
+        let mut controller = controller_with_policy();
+        controller.fps_gears = vec![30.0, 45.0, 60.0];
+        controller.current_target_fps = 60.0;
+        controller.perf_index = 0.45;
+        for _ in 0..20 {
+            controller.fps_window.push(45.5);
+        }
+        let GearDecision::Downgrade {
+            target,
+            perf,
+            dampen,
+        } = controller.evaluate_gear(45.5, 45.5)
+        else {
+            panic!("stable 45fps must be identified as a native gear");
+        };
+        assert_eq!(target, 45.0);
+        controller.do_gear_switch(target, perf, dampen);
+        assert_eq!(controller.native_gear_lock, Some(45.0));
+
+        // 复现 1221 日志：长窗仍 45.7fps、短窗仅回到 ~52fps 时，旧低性能启发式会升回 60；
+        // 原生档已封定后必须拒绝，直到真实接近下一档。
+        controller.upgrade_cooldown = 0;
+        controller.upgrade_confirm_frames = 0;
+        controller.downgrade_confirm_frames = 0;
+        controller.fps_window.clear();
+        for _ in 0..90 {
+            controller.fps_window.push(45.7);
+        }
+        for _ in 0..200 {
+            assert!(matches!(
+                controller.evaluate_gear(45.7, 52.0),
+                GearDecision::Hold
+            ));
+        }
+        assert_eq!(controller.current_target_fps, 45.0);
+
+        controller.fps_window.clear();
+        for _ in 0..90 {
+            controller.fps_window.push(60.0);
+        }
+        let mut upgraded = None;
+        for _ in 0..40 {
+            if let GearDecision::Upgrade {
+                target,
+                perf,
+                dampen,
+            } = controller.evaluate_gear(60.0, 60.0)
+            {
+                upgraded = Some((target, perf, dampen));
+                break;
+            }
+        }
+        let (target, perf, dampen) =
+            upgraded.expect("real 60fps evidence must leave the 45fps lock");
+        assert_eq!(target, 60.0);
+        controller.do_gear_switch(target, perf, dampen);
+        assert_eq!(controller.native_gear_lock, None);
+    }
+
+    #[test]
+    fn downgrade_rescue_never_lowers_existing_perf() {
+        let mut controller = controller_with_policy();
+        controller.fps_gears = vec![30.0, 45.0, 60.0];
+        controller.current_target_fps = 60.0;
+        controller.perf_index = 0.97;
+        for i in 0..20 {
+            controller
+                .fps_window
+                .push(if i % 2 == 0 { 40.0 } else { 58.0 });
+        }
+
+        assert!(matches!(
+            controller.evaluate_gear(49.0, 49.0),
+            GearDecision::Hold
+        ));
+        assert_eq!(controller.perf_index, 0.97);
+        assert!(!controller.downgrade_boost_active);
+        assert_eq!(controller.downgrade_confirm_frames, 1);
+
+        controller.downgrade_confirm_frames = 0;
+        controller.perf_index = 0.80;
+        assert!(matches!(
+            controller.evaluate_gear(49.0, 49.0),
+            GearDecision::Hold
+        ));
+        assert_eq!(controller.perf_index, 0.90);
+        assert!(controller.downgrade_boost_active);
+    }
+
+    #[test]
+    fn klbqm_like_90fps_drop_does_not_lower_full_perf() {
+        let mut controller = controller_with_policy();
+        controller.fps_gears = vec![45.0, 60.0, 75.0, 90.0];
+        controller.current_target_fps = 90.0;
+        controller.perf_index = 1.0;
+        // 1221 卡拉彼丘低帧段：平均 79.9 fps 但抖动超过原生档识别阈值，曾触发 P 1.00→0.90。
+        for i in 0..20 {
+            controller
+                .fps_window
+                .push(if i % 2 == 0 { 61.0 } else { 98.8 });
+        }
+
+        assert!(matches!(
+            controller.evaluate_gear(79.9, 79.9),
+            GearDecision::Hold
+        ));
+        assert_eq!(controller.perf_index, 1.0);
+        assert!(!controller.downgrade_boost_active);
+        assert_eq!(controller.downgrade_confirm_frames, 1);
     }
 
     #[test]
@@ -867,7 +985,6 @@ pub(crate) mod tests {
             1,
             ClusterProfile::default(),
             500,
-            None,
             1,
         ));
         controller.policies[1].cpu_ids = vec![1];

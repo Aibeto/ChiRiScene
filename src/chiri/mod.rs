@@ -1968,7 +1968,7 @@ fn build_aff_snapshot(
             let row = match st.base.get_mut(&tid) {
                 Some(e) => {
                     // 槽级差分基准 = 本结构（恒等于上次落盘值）；身份（pid/comm）一并参与：冷长尾最长 30 帧才采样一次，期间 tid 复用若不比身份，新线程会沿用旧 pid/comm 的行
-                    let comm_ch = e.comm != s.comm;
+                    let comm_ch = e.comm != s.comm.as_str();
                     let util_ch = e.util != util;
                     let core_ch = e.core != s.processor;
                     let home_ch = e.home != home;
@@ -1984,7 +1984,7 @@ fn build_aff_snapshot(
                         // comm 只在真变了才改写，复用 String 容量、稳态零分配
                         if comm_ch {
                             e.comm.clear();
-                            e.comm.push_str(&s.comm);
+                            e.comm.push_str(s.comm.as_str());
                         }
                     }
                     e.ticks = s.ticks;
@@ -1996,12 +1996,12 @@ fn build_aff_snapshot(
                     e.pid = pid;
                     if refresh {
                         // 刷新帧：全量重锚（下游据此重建存活集合），不做槽级省略；comm 必构造
-                        comm_tok = Some(clean_comm(&s.comm));
+                        comm_tok = Some(clean_comm(s.comm.as_str()));
                         Some(e.full_row(tid))
                     } else if any_ch {
                         // 常态：只写变化的那部分，未变槽 `-`、尾部未变槽整段省略；[C1] 仅 comm 真变化时才构造 token（其余槽变化不构造）
                         if comm_ch {
-                            comm_tok = Some(clean_comm(&s.comm));
+                            comm_tok = Some(clean_comm(s.comm.as_str()));
                         }
                         Some(render_t_row(
                             pid,
@@ -2029,12 +2029,12 @@ fn build_aff_snapshot(
                             home,
                             pin: pinned,
                             pid,
-                            comm: s.comm.clone(),
+                            comm: s.comm.as_str().to_owned(),
                             hot_until: frame + AFF_SNAP_REFRESH_FRAMES,
                             full_row: diag_slice::FullRowCache::default(),
                         },
                     );
-                    comm_tok = Some(clean_comm(&s.comm));
+                    comm_tok = Some(clean_comm(s.comm.as_str()));
                     if refresh {
                         Some(render_t_row(
                             pid,
@@ -2062,7 +2062,7 @@ fn build_aff_snapshot(
             };
             // [C1] 每 pid 本帧首条线程即便上面未构造 token（全槽未变、本帧省行）也要补齐，否则 p 行 comm 兜底取不到该 pid 的净化 comm
             if first_pid && comm_tok.is_none() {
-                comm_tok = Some(clean_comm(&s.comm));
+                comm_tok = Some(clean_comm(s.comm.as_str()));
             }
             th_rows.push((pid, tid, comm_tok.unwrap_or(Cow::Borrowed("")), row));
         }
@@ -2213,7 +2213,7 @@ fn build_aff_snapshot(
                     home,
                     pin,
                     pid,
-                    comm: sample.comm,
+                    comm: sample.comm.into_string(),
                     hot_until: frame + AFF_SNAP_REFRESH_FRAMES,
                     full_row: diag_slice::FullRowCache::default(),
                 },
@@ -2999,7 +2999,6 @@ pub fn start_scheduler_thread(
                                 if fas_package_ready(&pkg)
                                     && pid > 0
                                     && fas_cooldown_until.is_none_or(|until| Instant::now() >= until)
-                                    && crate::monitor::app_detect::raw_foreground_package_arc().as_ref() == pkg
                                     && fas_mgr.activate(&pkg, pid)
                                 {
                                     fas_mgr.set_frame_feedback_enabled(is_screen_on);
@@ -3586,16 +3585,15 @@ pub fn start_scheduler_thread(
                     {
                         // 一致快照 + owner 进程判据；只有新会话才受 cooldown 限制
                         let snapshot = fas_foreground_snapshot();
-                        let raw_pkg = fas_raw_foreground_package();
                         let cur_pkg = snapshot
                             .as_ref()
                             .filter(|snapshot| snapshot.is_valid())
                             .map(|snapshot| snapshot.package.as_ref());
                         let new_session_ready = fas_cooldown_until
                             .is_none_or(|until| Instant::now() >= until);
-                        if let Some(cur_pkg) = cur_pkg.filter(|pkg| {
-                            raw_pkg.as_ref() == *pkg && fas_package_ready(pkg)
-                        }) {
+                        // raw_foreground 只用于焦点探针（raw 与 owner 不一致时进入窗口核验）；
+                        // 不能拿它阻断 FAS 激活，否则 systemui/IME 等前置 raw 候选会让合法的 fas 模式永久滞留为旧模式。
+                        if let Some(cur_pkg) = cur_pkg.filter(|pkg| fas_package_ready(pkg)) {
                             let Some(snapshot) = snapshot.as_ref() else { continue; };
                             let owner_matches = fas_mgr
                                 .owner_matches_process(snapshot.pid, snapshot.process_starttime);
@@ -4082,9 +4080,7 @@ pub fn start_scheduler_thread(
                             continue;
                         }
                         let Some(snapshot) = snapshot else { continue; };
-                        let raw_package = fas_raw_foreground_package();
-                        let fas_ready = fas_package_ready(&package_name)
-                            && raw_package.as_ref() == package_name;
+                        let fas_ready = fas_package_ready(&package_name);
                         // FAS 同包返回与换游戏必须先于模式去重；已持有实例不受 cooldown 限制
                         if mode == "fas" && fas_ready && fas_mgr.is_active() {
                             let same_session = fas_mgr
@@ -4328,11 +4324,7 @@ pub fn start_scheduler_thread(
                                 snapshot.process_starttime,
                             )
                         });
-                        let raw_package = fas_raw_foreground_package();
-                        if !event_matches
-                            || raw_package.as_ref() != package_name
-                            || !fas_package_ready(&package_name)
-                        {
+                        if !event_matches || !fas_package_ready(&package_name) {
                             reconcile_fas_focus(&mut fas_mgr, &window_probe, &mut confirmed_window_focus,
                                 &mut pending_mode_after_fas, is_screen_on);
                             continue;

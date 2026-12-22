@@ -67,7 +67,7 @@ mod embedded_rules_tests {
     fn embedded_rules_parse_activity_boost_ttl() {
         let rules = super::embedded_rules();
         assert!(rules.dynamic_enabled);
-        assert_eq!(rules.activity_boost_ttl_secs, 30);
+        assert_eq!(rules.activity_boost_ttl_secs, 10);
         assert_eq!(
             rules
                 .app_modes
