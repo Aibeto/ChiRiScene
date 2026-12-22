@@ -176,7 +176,7 @@
 
 > 实现与契约见 `agentsdocs/03-chiri.md`「慢速 AI 调度辅助层」与 `agentsdocs/02-convention.md` 同名小节；代码收口在 `719a480`、`14bf59b`。默认 `normal/ai.yaml`: `shadow_enabled: true` / `control_enabled: false`；模型 `chiri-ai-v0.2-prior` 是人工先验，schema 2（45→8→7 tanh MLP），尚未训练。控制链路 CLG/Tuned/FAS/EEM 已接线并有单测，但当前运行禁止实际接管。
 
-- [x] **离线收口**：模型校验、充放电特征过滤、Package/模式切换历史换代、内部总闸、禁控模式、双层钳制、FAS 两路径 floor 一致、CLG Worker 刷新、日志 JSONL 与 500ms 控制节拍均有单测；`YUMI_SKIP_EBPF=1 cargo test -p chiri --offline` = 365 passed / 1 ignored；真机未验。
+- [x] **离线收口**：模型校验、充放电特征过滤、Package/模式切换历史换代、内部总闸、禁控模式、双层钳制、FAS 两路径 floor 一致、CLG Worker 刷新、日志 JSONL 与 500ms 控制节拍均有单测；当前测试基线 `YUMI_SKIP_EBPF=1 cargo test -p chiri --offline -- --test-threads=1` = **369 passed / 2 failed / 1 ignored**；2 项失败是故意标记的 `module.prop` `versionCode= 70004-ai` 触发 `remote_push` 纯数字断言，属预期、不改该版本号；真机未验。
 - [x] **控制语义加固（2026-12-22，已落地）**：AI 特征输入改读 `cfg.affinity.eem_hysteresis` 配置基线，避免控制开启后读取自身 EEM 偏置形成自反馈；`AffinityManager` 新增 EEM 偏置清零并在 release、实际模式切换（含 FAS 延迟退出/回退）、息屏/禁控模式、控制门关闭时复位到配置基线，EEM 未接管时不下发；补 EEM 基线/释放/清零单测。
 - [ ] **真机影子验收（控制保持关闭）**：2026-12-22 已离线核对 `1222-011534` 的 43,226 条与 `1222-170710`（70004-ai）的 19,831 条 schema 2 JSONL，均解析错误 0、`ctl=false` 全量；后者含真实 `mode=fas` 1,704 条（`klbqm` 2 次激活），但软件温控关闭（`thermal_cap` 恒 100、FAS `tth=0`）且无 DOWN/禁控模式样本。当前分支的控制语义加固尚未真机复验，控制继续关闭；部署后仍需确认启动日志含 `model=chiri-ai-v0.2-prior schema=2 shadow=true control=false`，亮屏约 1s/息屏约 5s、`ctl` 恒 `false`、充电/未知态功率特征归零、切换 App/模式后历史换代、所有消费者实际偏置为 0 且无 AI 引发的 sysfs 写；补齐热保护、FAS、息屏、DOWN 与禁控场景后再进入离线回放与训练。真机验收前不得声称运行时收益或控制效果。
 - [ ] **离线回放与权重训练**：只用同 SoC/版本/`schema=2` 且 `model` 一致的数据，以 `f`（或 `in`+同版历史重建）做离线回放；训练/校准输出权重，保留 7 个输出的边界与符号语义。若特征顺序/归一化变化，先递增 `SCHEMA_VERSION` 并同步 `ai_model.yaml`、03/05 文档；训练产物落地前不得把 `v0.2-prior` 称为「训练模型」。
