@@ -10,9 +10,7 @@ use crate::common::CoreGroup;
 use crate::utils::{FastReader, SysPathExist};
 use log::{debug, error, info, warn};
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::ops::Deref;
-use std::os::unix::ffi::OsStrExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -749,7 +747,7 @@ fn logged_write(path: &str, val: &str) -> std::io::Result<()> {
 
 const THREAD_COMM_INLINE_MAX: usize = 16;
 
-/// `/proc/<tid>/stat` 的线程名：Linux task comm 常规 ≤16 字节，绝大多数命中内联分支零堆分配；
+/// 线程 stat 的 comm：Linux task comm 常规 ≤16 字节，绝大多数命中内联分支零堆分配；
 /// 超长夹具走 overflow 保留完整原文，避免改变旧 `read_to_string` 的语义。
 #[derive(Debug)]
 pub struct ThreadComm {
@@ -819,8 +817,11 @@ pub struct ThreadSample {
     pub processor: i32,
 }
 
-/// 构造 `/proc/<tid>/stat` 路径到栈缓冲，避免每线程采样都分配一份 String。
-fn thread_stat_path(tid: i32, buf: &mut [u8; 32]) -> Option<&[u8]> {
+/// 构造 `/proc/<tid>/task/<tid>/stat` NUL 结尾路径到栈缓冲，避免每线程采样分配 String/CString。
+///
+/// 注意：Linux 的 `/proc/<tid>/stat` 对非主线程返回线程组累计 CPU 时间，不能用于逐线程 util；
+/// 必须走 `task/<tid>/stat` 才能拿到该线程自己的 utime/stime 与 starttime。
+fn thread_stat_path(tid: i32, buf: &mut [u8; 64]) -> Option<&std::ffi::CStr> {
     if tid <= 0 {
         return None;
     }
@@ -836,9 +837,10 @@ fn thread_stat_path(tid: i32, buf: &mut [u8; 32]) -> Option<&[u8]> {
         }
     }
     const PREFIX: &[u8] = b"/proc/";
+    const TASK: &[u8] = b"/task/";
     const SUFFIX: &[u8] = b"/stat";
-    let total = PREFIX.len() + digits_len + SUFFIX.len();
-    if total > buf.len() {
+    let total = PREFIX.len() + digits_len + TASK.len() + digits_len + SUFFIX.len();
+    if total >= buf.len() {
         return None;
     }
     buf[..PREFIX.len()].copy_from_slice(PREFIX);
@@ -847,11 +849,18 @@ fn thread_stat_path(tid: i32, buf: &mut [u8; 32]) -> Option<&[u8]> {
         buf[cursor] = *digit;
         cursor += 1;
     }
+    buf[cursor..cursor + TASK.len()].copy_from_slice(TASK);
+    cursor += TASK.len();
+    for digit in digits[..digits_len].iter().rev() {
+        buf[cursor] = *digit;
+        cursor += 1;
+    }
     buf[cursor..cursor + SUFFIX.len()].copy_from_slice(SUFFIX);
-    Some(&buf[..total])
+    buf[total] = 0;
+    std::ffi::CStr::from_bytes_with_nul(&buf[..=total]).ok()
 }
 
-/// 解析 `/proc/<tid>/stat` 字节：comm 以首 '(' 与末 ')' 定界（comm 自身可含括号/空格），
+/// 解析 `/proc/<tid>/task/<tid>/stat` 字节：comm 以首 '(' 与末 ')' 定界（comm 自身可含括号/空格），
 /// 单次遍历同时取 utime/stime、starttime、processor 与字段总数；comm 常规走内联缓冲不分配。
 fn parse_thread_stat_bytes(bytes: &[u8]) -> Option<ThreadSample> {
     let open = bytes.iter().position(|&b| b == b'(')?;
@@ -889,28 +898,76 @@ fn parse_thread_stat_bytes(bytes: &[u8]) -> Option<ThreadSample> {
     })
 }
 
-/// 单线程 stat 采样（快照取数复用）：路径/读取缓冲/comm 全部内联，避免每 TID 多次堆分配。
+struct OwnedFd(i32);
+
+impl Drop for OwnedFd {
+    fn drop(&mut self) {
+        // SAFETY: fd 由本 guard 独占持有，Drop 只关闭一次。
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+/// 单线程 stat 采样（快照取数复用）：路径/读取缓冲/comm 全部内联，并直接走 libc open/read，
+/// 避免每 TID 一次 `std::fs::File` 的 CString 堆分配与包装开销；采样频率与字段不变。
+/// 路径必须使用 `task/<tid>/stat`，否则多线程进程的所有线程会读到同一份线程组累计 CPU 时间。
 pub fn sample_one_tid(tid: i32) -> Option<ThreadSample> {
-    let mut path_buf = [0u8; 32];
-    let path_bytes = thread_stat_path(tid, &mut path_buf)?;
-    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(path_bytes));
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut path_buf = [0u8; 64];
+    let path = thread_stat_path(tid, &mut path_buf)?;
+    let fd = loop {
+        // SAFETY: path 是栈上 NUL 结尾字节串，open 不保留指针。
+        let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        if fd >= 0 {
+            break fd;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return None;
+        }
+    };
+    let _fd = OwnedFd(fd);
     let mut buf = [0u8; 512];
     let mut len = 0usize;
     loop {
-        match file.read(&mut buf[len..]) {
-            Ok(0) => return parse_thread_stat_bytes(&buf[..len]),
-            Ok(read) => {
-                len += read;
-                if len == buf.len() {
-                    // 常规 stat 行远短于 512B；超长 comm 等极端输入保底走完整读取。
-                    let mut overflow = buf.to_vec();
-                    file.read_to_end(&mut overflow).ok()?;
-                    return parse_thread_stat_bytes(&overflow);
-                }
+        // SAFETY: fd 有效，缓冲区剩余区间可写。
+        let read = unsafe {
+            libc::read(
+                fd,
+                buf[len..].as_mut_ptr().cast::<libc::c_void>(),
+                buf.len() - len,
+            )
+        };
+        if read > 0 {
+            len += read as usize;
+            if len == buf.len() {
+                break;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => return None,
+        } else if read == 0 {
+            return parse_thread_stat_bytes(&buf[..len]);
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return None;
+            }
+        }
+    }
+    // 常规 stat 行远短于 512B；超长 comm 等极端输入保底走完整读取。
+    let mut overflow = buf.to_vec();
+    loop {
+        let mut extra = [0u8; 512];
+        // SAFETY: fd 有效，extra 可写。
+        let read =
+            unsafe { libc::read(fd, extra.as_mut_ptr().cast::<libc::c_void>(), extra.len()) };
+        if read > 0 {
+            overflow.extend_from_slice(&extra[..read as usize]);
+        } else if read == 0 {
+            return parse_thread_stat_bytes(&overflow);
+        } else {
+            let err = std::io::Error::last_os_error();
+            if err.kind() != std::io::ErrorKind::Interrupted {
+                return None;
+            }
         }
     }
 }
@@ -972,7 +1029,7 @@ struct ThreadState {
     last_mask_write: Option<(u64, Instant)>,
     /// [eem] 最近一次采样到的窗口 util%（0..100）：放置内核的需求来源
     util_pct: f32,
-    /// [eem] 最近一次采样到的**当前所在核**（`/proc/<tid>/stat` 的 processor，-1 = 未采到）：
+    /// [eem] 最近一次采样到的**当前所在核**（`task/<tid>/stat` 的 processor，-1 = 未采到）：
     /// 首次接管时用它确定起始簇（此时既没有 `home` 也没有记账簇）
     last_cpu: i32,
     /// [eem] 本线程当前占用的连续核区间（None = 尚未接管）
@@ -3966,5 +4023,44 @@ mod tests {
         assert_eq!(sample.starttime, Some(789));
         assert_eq!(sample.processor, 5);
         assert!(parse_thread_stat_bytes(b"4242 (short) R 0\n").is_none());
+    }
+
+    #[test]
+    fn thread_stat_path_is_nul_terminated() {
+        let mut buf = [0u8; 64];
+        let path = thread_stat_path(1234, &mut buf).expect("valid tid");
+        assert_eq!(path.to_bytes(), b"/proc/1234/task/1234/stat");
+        assert!(thread_stat_path(0, &mut buf).is_none());
+        assert!(thread_stat_path(-1, &mut buf).is_none());
+    }
+
+    #[test]
+    fn sample_one_tid_reads_current_process_main_thread() {
+        let sample = sample_one_tid(std::process::id() as i32).expect("main thread stat");
+        assert!(!sample.comm.as_str().is_empty());
+        assert!(sample_one_tid(-1).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sample_one_tid_reads_thread_starttime_not_group_starttime() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let tid = unsafe { libc::syscall(libc::SYS_gettid) } as i32;
+            tx.send(tid).expect("send tid");
+            std::thread::park();
+        });
+        let tid = rx.recv().expect("receive tid");
+        std::thread::sleep(Duration::from_millis(20));
+
+        let sample = sample_one_tid(tid).expect("worker thread stat");
+        let proc_stat = std::fs::read_to_string("/proc/self/stat").expect("self stat");
+        let group_starttime =
+            parse_thread_stat_bytes(proc_stat.as_bytes()).and_then(|sample| sample.starttime);
+
+        assert!(sample.starttime.is_some());
+        assert_ne!(sample.starttime, group_starttime);
+        handle.thread().unpark();
+        handle.join().expect("join worker thread");
     }
 }

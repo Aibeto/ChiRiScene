@@ -76,6 +76,10 @@ pub struct FasManager {
     /// 置位瞬间唤醒待机线程 `crate::monitor::FasSignal`
     fas_signal: Arc<FasSignal>,
     generation: u64,
+    /// 进程/焦点会话代际：只在新建实例或同包 PID 替换时递增；帧反馈暂停/恢复只 bump
+    /// `generation`（拒绝旧帧事件），不能改写它，否则窗口探针刚取得的 Focused 证据会失效并触发
+    /// 反馈暂停→重新 attach→预热归零的循环。
+    focus_generation: u64,
 }
 
 impl FasManager {
@@ -101,6 +105,7 @@ impl FasManager {
             temp_path,
             fas_signal,
             generation: 0,
+            focus_generation: 0,
         }
     }
 
@@ -144,6 +149,7 @@ impl FasManager {
                 inst.identity = ProcessIdentity::attach(pid);
                 inst.frame_source.pid = pid as u32;
                 inst.frame_source.generation = self.generation;
+                self.focus_generation = self.generation;
                 inst.controller.set_game(pid, pkg);
                 inst.controller.reset_frame_feedback();
                 // 新会话（PID 替换）同样重置开环沿状态：reset_frame_feedback 使 warmup_remaining>0，
@@ -210,6 +216,7 @@ impl FasManager {
             .generation
             .checked_add(1)
             .expect("FAS generation exhausted");
+        self.focus_generation = self.generation;
         self.instance = Some(FasInstance {
             package: pkg.to_string(),
             frame_source: FrameSource {
@@ -304,6 +311,11 @@ impl FasManager {
 
     pub fn frame_source(&self) -> Option<FrameSource> {
         self.instance.as_ref().map(|instance| instance.frame_source)
+    }
+
+    /// 窗口焦点探针使用的稳定会话代际；不随帧反馈暂停/恢复变化。
+    pub fn focus_generation(&self) -> u64 {
+        self.focus_generation
     }
 
     /// 帧率当前是否可取：FAS 实例存在、帧反馈启用、已过预热、且最近一帧未过期；用于「能取到窗口帧率时不因叠加窗口（输入法/小窗/帧率悬浮窗）降级为仅调频」
@@ -544,6 +556,7 @@ mod tests {
     fn active_manager() -> FasManager {
         let mut manager = FasManager::new(None, Arc::new(FasSignal::new(false)));
         manager.generation = 1;
+        manager.focus_generation = 1;
         manager.instance = Some(FasInstance {
             package: "com.tencent.tmgp.sgame".to_string(),
             frame_source: FrameSource {
@@ -639,9 +652,11 @@ mod tests {
     fn feedback_transitions_invalidate_sessions_but_preserve_owner() {
         let mut manager = active_manager();
         let initial = manager.frame_source().unwrap();
+        let initial_focus_generation = manager.focus_generation();
         manager.set_frame_feedback_enabled(false);
         let suspended = manager.frame_source().unwrap();
         assert!(suspended.generation > initial.generation);
+        assert_eq!(manager.focus_generation(), initial_focus_generation);
         assert_eq!(manager.active_pid(), Some(std::process::id() as i32));
         assert!(manager.fas_signal.is_active());
         assert!(!manager.fas_signal.frame_source_active());
@@ -650,6 +665,7 @@ mod tests {
         manager.set_frame_feedback_enabled(true);
         let resumed = manager.frame_source().unwrap();
         assert!(resumed.generation > suspended.generation);
+        assert_eq!(manager.focus_generation(), initial_focus_generation);
         assert!(manager.fas_signal.frame_source_active());
     }
 
@@ -712,12 +728,14 @@ mod tests {
     fn same_package_pid_replacement_advances_generation() {
         let mut manager = active_manager();
         let first = manager.frame_source().unwrap();
+        let first_focus_generation = manager.focus_generation();
         let replacement = std::process::id() as i32 + 1;
         manager.instance.as_mut().unwrap().identity = ProcessIdentity::for_test(Some(1234));
         assert!(manager.activate("com.tencent.tmgp.sgame", replacement));
         let replaced = manager.frame_source().unwrap();
         assert_eq!(replaced.pid, replacement as u32);
         assert!(replaced.generation > first.generation);
+        assert!(manager.focus_generation() > first_focus_generation);
         assert_eq!(manager.active_pid(), Some(replacement));
     }
 

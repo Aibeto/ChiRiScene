@@ -61,11 +61,15 @@
 
 - **raw foreground 是探针输入，不是 FAS 激活资格**：`app_detect` 的 raw 值是未过滤 cgroup 首候选，可被 systemui/IME 等干扰；四个 FAS 激活入口只能校验过滤后的前台快照、FAS ready、owner 身份/starttime 与冷却。1222 包的合法 `reduce -> fas` 曾因 raw 比较在调度器侧全程未激活。raw 只留给窗口焦点核验，不能再拿来做激活前门。
 
-- **原生档锁不能被弱证据绕过，降档加速不得反向降频**：原生档识别后必须同时看到长短窗都真正接近下一档才允许普通升档（5fps 回滞）；已通知“降档加速”时 `new perf` 必须严格大于旧值，否则应走降档确认。否则低性能启发式会让 30/45/60 档反复翻转，甚至出现 `P 1.00 -> 0.90` 的“抢救降频”。
+- **原生档锁不能被弱证据绕过，帧静默不能清档位记忆**：原生档识别后必须同时看到长短窗都真正接近下一档才允许普通升档（5fps 回滞）；`native_gear_lock`、降档退避和升档冷却属于游戏会话，500ms 帧静默、open-loop 恢复、反馈暂停/恢复都不得清除，只在换游戏/重建会话/档位表变化时归零。高刷目标的降档阈值按 `max(10, 15% target)` 放大，避免 90fps 实际 80–85fps 时在 80fps 边界与 75fps 零回滞往返。降档加速增益不足 0.005 不启动，日志 P 值保留三位小数；否则低性能启发式会让 30/45/60 档反复翻转，或出现 `P 1.00 -> 0.90` / `0.90 -> 0.90` 的“抢救”噪声。
 
-- **热路径省分配不得改变采样语义**：`/proc/<tid>/stat` 省略堆分配时，栈缓冲/内联 comm 必须保留 comm 中括号与空格、UTF-8 失败语义和超长回退；`snapshot_procs` 复用 `scratch HashMap` 必须每帧交换并清空，保留全部 TGID 与基线差分。不得用截断、减字段或降采样换性能；收益仍需真机 `selfcost` 与延迟分位验证。
+- **热路径省分配不得改变采样语义**：逐线程 stat 必须读 `/proc/<tid>/task/<tid>/stat`；Linux 的 `/proc/<tid>/stat` 对非主线程返回线程组累计 CPU 时间与进程 starttime，会把整个进程的用量复制到每个线程（170710 中 B 站 337 个线程同为 69–71%、KLBQM 443 个线程同为 100%），污染 `@S` util、EEM/亲和决策和 TID 复用身份核验。`sample_one_tid` 用栈上 NUL 路径走 libc `open/read/close` 时仍须保留 comm 中括号与空格、UTF-8 失败语义和超长回退，不改变采样频率、线程集与字段；`snapshot_procs` 复用 `scratch HashMap` 必须每帧交换并清空，保留全部 TGID 与基线差分。不得用截断、减字段或降采样换性能；收益仍需真机 `selfcost` 与延迟分位验证。
+
+- **未确认游戏内可选档位时不要删 FAS 候选档**：1221/1222 日志里 KLBQM 的 60/75 目标没有稳定命中对应 FPS（60 目标实际约 46–49、75 目标约 70–74），但只能证明这两段不是稳定原生档，不能证明游戏没有 60/75 设置。先修控制回滞、锁存与状态清理语义；确需删档必须由用户提供游戏内可选档位清单，不能按日志中的瞬时目标直接删 `fps_gears` / `target_fps`。
 
 - **FPS 静默告警只属于 FAS 帧反馈探针**：播放态旁路本来在静态页/暂停时无帧，不能报成「FAS 转开环」。`check_frame_silent` 必须检查活跃状态的 `source.frame_feedback`；普通 FAS 探针挂载后零事件仍须告警。
+
+- **帧反馈 generation 与窗口焦点 generation 必须分离**：`FrameSource.generation` 负责拒绝旧帧事件，反馈暂停/恢复会 bump；窗口探针的 `WindowRequest.generation` 必须用只在新建实例/同包 PID 替换时递增的 `focus_generation`。`reconcile_fas_focus` 也不得在 warmup/stale 时抢先暂停反馈，否则每次刚拿到的 Focused 证据都会因 generation 变更失效，同一 PID 反复 detach/attach、预热永远归零并制造 open-loop。只有最终 Focused/LoadOnly/Grace 决策才能切换反馈。
 
 - **分析产物不等于 `/tmp` 临时文件（2026-12-22）**：`devimpbin/<tag>/` 是解包与探针结果，必须保留；用户允许清理的是 `/tmp` 或自己明确创建的临时探针文件。曾误删 `devimpbin/1221-021905/`，随后从原始 tar 重建。清理前先确认路径与生成来源，不能按“本轮生成”一刀切删除。
 
