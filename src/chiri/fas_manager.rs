@@ -42,6 +42,8 @@ const PERFMGR_ENABLE_PATHS: [&str; 2] = [
 // [types]
 struct FasInstance {
     package: String,
+    /// 当前分支模式：`fas` 或 `faps`（事件行用）
+    mode: &'static str,
     frame_source: FrameSource,
     /// owner 进程身份（starttime + 可选 pidfd）：同包 PID 复用与存活判定的依据
     identity: ProcessIdentity,
@@ -217,8 +219,10 @@ impl FasManager {
             .checked_add(1)
             .expect("FAS generation exhausted");
         self.focus_generation = self.generation;
+        let mode = if rules.faps { "faps" } else { "fas" };
         self.instance = Some(FasInstance {
             package: pkg.to_string(),
+            mode,
             frame_source: FrameSource {
                 pid: pid as u32,
                 generation: self.generation,
@@ -247,12 +251,12 @@ impl FasManager {
                 )
             ),
         }
-        crate::logger::main_event("fas", pkg, "activate");
+        crate::logger::main_event(mode, pkg, "activate");
         true
     }
 
     /// C2：立即去激活（reset_all_freqs + clear_game + governor 按快照恢复），并清零 fas_signal（fps_monitor 摘除 uprobe 回到零开销待机）
-    /// 无活跃实例 no-op；延迟退出请求一并取消，打点 info scheduler-fas-deactivate（pkg）+ main_event("fas", pkg, "deactivate")
+    /// 无活跃实例 no-op；延迟退出请求一并取消，打点 info scheduler-fas-deactivate（pkg）+ main_event(mode, pkg, "deactivate")
     // [deactivate]
     pub fn deactivate_active(&mut self) {
         let Some(mut inst) = self.instance.take() else {
@@ -282,6 +286,7 @@ impl FasManager {
         inst.controller.clear_game();
         self.governor.release();
         let pkg = inst.package;
+        let mode = inst.mode;
         info!(
             "{}",
             t_with_args(
@@ -289,7 +294,7 @@ impl FasManager {
                 &fluent_args!("pkg" => pkg.as_str())
             )
         );
-        crate::logger::main_event("fas", &pkg, "deactivate");
+        crate::logger::main_event(mode, &pkg, "deactivate");
     }
 
     /// C5：收尾/失败路径（panic 自愈、DOWN、fas_enabled=false 热重载）——立即全退
@@ -559,6 +564,7 @@ mod tests {
         manager.focus_generation = 1;
         manager.instance = Some(FasInstance {
             package: "com.tencent.tmgp.sgame".to_string(),
+            mode: "fas",
             frame_source: FrameSource {
                 pid: std::process::id(),
                 generation: 1,
@@ -592,6 +598,7 @@ mod tests {
         let mut unknown_baseline = FasManager::new(None, Arc::new(FasSignal::new(false)));
         unknown_baseline.instance = Some(FasInstance {
             package: "game".to_string(),
+            mode: "fas",
             frame_source: FrameSource {
                 pid: 100,
                 generation: 0,

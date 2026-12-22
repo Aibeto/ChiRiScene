@@ -318,8 +318,12 @@ impl FasController {
         !self.uses_load_control()
     }
 
-    /// load-only 的地板：沿用配置 base（叠加同一 AI 偏置），不叠加 current_target_fps bonus，帧反馈暂停时目标帧率与负载无关
+    /// load-only 的地板：普通 FAS 沿用配置 base（叠加同一 AI 偏置），不叠加 current_target_fps bonus。
+    /// FAPS 零掉帧分支与帧反馈路径共用 `perf_cold_boot` 高地板，避免预热/开环或稳态下调。
     pub(super) fn load_control_floor(&self) -> f32 {
+        if self.cfg.faps {
+            return self.effective_perf_floor();
+        }
         (self.cfg.perf_floor + self.ai_perf_floor_delta)
             .clamp(0.0, 0.45)
             .min(self.cfg.perf_ceil)
@@ -377,12 +381,24 @@ impl FasController {
 
     // [helpers] 辅助方法
 
-    /// 有效 perf_floor：高刷 budget 仅 6.9~8.3ms，perf 过低时突发负载立刻卡顿，故随 target_fps 抬高
-    /// floor = base + (target_fps-60)*0.004，上限 0.45（60fps→0.22、90fps→0.34、120fps→0.40、144fps→0.45）
+    /// 有效 perf_floor：普通 FAS 高刷 budget 仅 6.9~8.3ms，perf 过低时突发负载立刻卡顿，故随 target_fps 抬高
+    /// floor = base + (target_fps-60)*0.004，上限 0.45（60fps→0.22、90fps→0.34、120fps→0.40、144fps→0.45）。
+    /// FAPS 零掉帧分支直接使用 `perf_cold_boot`（叠加同一 AI 偏置），不允许稳态衰减回普通低地板。
     pub(super) fn effective_perf_floor(&self) -> f32 {
+        if self.cfg.faps {
+            return (self.cfg.perf_cold_boot + self.ai_perf_floor_delta)
+                .clamp(0.0, 1.0)
+                .min(self.cfg.perf_ceil);
+        }
         let base = self.cfg.perf_floor;
         let fps_bonus = ((self.current_target_fps - 60.0).max(0.0) * 0.004).min(0.25);
         (base + fps_bonus + self.ai_perf_floor_delta).clamp(0.0, 0.45)
+    }
+
+    /// 有效帧预算余量：FAPS 使用精确目标帧预算，普通 FAS 沿用配置 margin。
+    #[inline]
+    pub(super) fn effective_fps_margin(&self) -> f32 {
+        if self.cfg.faps { 0.0 } else { self.fps_margin }
     }
 
     /// 有效温度保护阈值：原始 temp_threshold=0 表示关闭；AI 温度偏置只在原保护开启时生效。
@@ -454,7 +470,8 @@ impl FasController {
     pub(super) fn refresh_cached_values(&mut self) {
         self.cached_norm = fps_norm(self.current_target_fps);
         self.cached_budget_ms = 1000.0 / self.current_target_fps.max(1.0);
-        self.cached_ema_budget = 1000.0 / (self.current_target_fps - self.fps_margin).max(1.0);
+        self.cached_ema_budget =
+            1000.0 / (self.current_target_fps - self.effective_fps_margin()).max(1.0);
         // 动态适配 PID 系数到当前 target_fps
         self.pid.adapt_to_target_fps(self.current_target_fps);
     }
@@ -464,7 +481,8 @@ impl FasController {
     pub(super) fn adjust_target_for_util(&mut self) {
         // [perf_lock] 锁频档下 target 偏移只影响 budget/判据、不影响实际频率（恒 perf_ceil），
         // 留着只会把日志里的目标帧率拖到 57fps，误导后续判读，直接不调
-        if self.cfg.perf_lock {
+        // FAPS 零掉帧分支同样固定有效 target，不允许按 util 下调目标帧率。
+        if self.cfg.perf_lock || self.cfg.faps {
             return;
         }
         if self.util_sample_timer.elapsed().as_millis() < 1000 {
@@ -1323,5 +1341,198 @@ pub(crate) mod tests {
         controller.consecutive_normal_frames = 100_000;
         controller.apply_steady_decay(60.0);
         assert_eq!(controller.perf_index, 0.95);
+    }
+
+    #[test]
+    fn faps_skips_steady_decay_and_target_fps_offset() {
+        let mut controller = controller_with_policy();
+        controller.cfg.faps = true;
+        controller.perf_index = 0.95;
+        controller.consecutive_normal_frames = 100_000;
+        controller.apply_steady_decay(90.0);
+        assert_eq!(controller.perf_index, 0.95);
+
+        controller.ema_fg_util = 0.30;
+        controller.util_sample_timer =
+            std::time::Instant::now() - std::time::Duration::from_secs(2);
+        for _ in 0..30 {
+            controller.adjust_target_for_util();
+        }
+        assert_eq!(controller.target_fps_offset, 0.0);
+    }
+
+    #[test]
+    fn faps_keeps_high_floor_when_frame_feedback_unavailable() {
+        let mut controller = controller_with_policy();
+        controller.cfg.faps = true;
+        controller.cfg.perf_cold_boot = 0.85;
+        controller.set_frame_feedback_enabled(false);
+        controller.update_cpu_util(0.05);
+        controller.update_core_utils(&[0.05]);
+        controller.update_load_control();
+        assert!(controller.perf_index >= 0.85 - 1e-6);
+        assert!(controller.policies[0].current_freq >= 400);
+    }
+
+    #[test]
+    fn faps_bypasses_util_soft_cap() {
+        let mut normal = controller_with_policy();
+        normal.perf_index = 0.90;
+        normal.ema_fg_util = 0.30;
+        normal.apply_freqs();
+
+        let mut faps = controller_with_policy();
+        faps.cfg.faps = true;
+        faps.perf_index = 0.90;
+        faps.ema_fg_util = 0.30;
+        faps.apply_freqs();
+
+        assert!(
+            faps.policies[0].current_freq > normal.policies[0].current_freq,
+            "FAPS must not let util soft cap pull down its target frequency"
+        );
+    }
+
+    #[test]
+    fn faps_boosts_immediately_on_frame_drop() {
+        let mut controller = controller_with_policy();
+        controller.cfg.faps = true;
+        controller.current_target_fps = 60.0;
+        controller.refresh_cached_values();
+        controller.perf_index = 0.30;
+        for _ in 0..10 {
+            controller.fps_window.push(56.0);
+        }
+        controller.ema_actual_ms = 18.0;
+        let act = controller.update_pid_and_jank(18.0);
+        assert_eq!(act, "faps-boost");
+        assert!(controller.perf_index >= controller.cfg.perf_cold_boot - 1e-6);
+        assert!(controller.jank_cooldown > 0);
+        assert!(controller.post_jank_guard_frames > 0);
+    }
+
+    #[test]
+    fn faps_pid_decay_stops_at_high_floor() {
+        let mut controller = controller_with_policy();
+        controller.cfg.faps = true;
+        controller.cfg.perf_cold_boot = 0.85;
+        controller.fps_gears = vec![60.0];
+        controller.current_target_fps = 60.0;
+        controller.reset_frame_feedback();
+        controller.warmup_remaining = 0;
+        controller.init_time = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        controller.perf_index = 1.0;
+        controller.ema_actual_ms = 15.5;
+
+        for _ in 0..240 {
+            controller.last_frame_at = Some(std::time::Instant::now());
+            controller.update_frame(15_500_000);
+        }
+
+        assert!(
+            controller.perf_index < 0.90,
+            "normal frames should still let PID decay"
+        );
+        assert!(
+            controller.perf_index >= controller.cfg.perf_cold_boot - 1e-6,
+            "FAPS PID decay must stop at perf_cold_boot"
+        );
+    }
+
+    #[test]
+    fn faps_mild_drop_keeps_raising_perf_above_floor() {
+        let mut controller = controller_with_policy();
+        controller.cfg.faps = true;
+        controller.cfg.perf_cold_boot = 0.85;
+        controller.fps_gears = vec![60.0];
+        controller.current_target_fps = 60.0;
+        controller.reset_frame_feedback();
+        controller.warmup_remaining = 0;
+        controller.init_time = std::time::Instant::now() - std::time::Duration::from_secs(10);
+        controller.last_frame_at = Some(std::time::Instant::now());
+        controller.perf_index = controller.cfg.perf_cold_boot;
+        controller.ema_actual_ms = 16.0;
+        for _ in 0..120 {
+            controller.fps_window.push(60.0);
+        }
+
+        controller.update_frame(18_000_000);
+
+        assert!(
+            controller.perf_index > controller.cfg.perf_cold_boot + 0.01,
+            "mild over-budget frame must continue boosting above the FAPS floor"
+        );
+        assert!(controller.jank_cooldown > 0);
+        assert!(controller.post_jank_guard_frames > 0);
+    }
+
+    #[test]
+    fn faps_does_not_accept_performance_drop_as_gear_downgrade() {
+        let mut controller = controller_with_policy();
+        controller.cfg.faps = true;
+        controller.fps_gears = vec![30.0, 60.0];
+        controller.current_target_fps = 60.0;
+        for _ in 0..120 {
+            controller.fps_window.push(48.0);
+        }
+        assert!(matches!(
+            controller.evaluate_gear(48.0, 48.0),
+            GearDecision::Hold
+        ));
+        assert_eq!(controller.current_target_fps, 60.0);
+    }
+
+    #[test]
+    fn faps_still_accepts_stable_native_gear_downgrade() {
+        let mut controller = controller_with_policy();
+        controller.cfg.faps = true;
+        controller.fps_gears = vec![30.0, 45.0, 60.0];
+        controller.current_target_fps = 60.0;
+        for _ in 0..119 {
+            controller.fps_window.push(45.5);
+        }
+        assert!(matches!(
+            controller.evaluate_gear(45.5, 45.5),
+            GearDecision::Hold
+        ));
+        controller.fps_window.push(45.5);
+        assert!(matches!(
+            controller.evaluate_gear(45.5, 45.5),
+            GearDecision::Downgrade { target, .. } if target == 45.0
+        ));
+    }
+
+    #[test]
+    fn faps_upgrades_on_real_overshoot_even_with_high_perf() {
+        let mut controller = controller_with_policy();
+        controller.cfg.faps = true;
+        controller.fps_gears = vec![60.0, 120.0];
+        controller.current_target_fps = 60.0;
+        controller.perf_index = 0.90;
+        for _ in 0..20 {
+            controller.fps_window.push(120.0);
+        }
+        assert!(matches!(
+            controller.evaluate_gear(120.0, 120.0),
+            GearDecision::Upgrade { target, .. } if target == 120.0
+        ));
+    }
+
+    #[test]
+    fn faps_does_not_use_low_perf_upgrade_without_fps_evidence() {
+        let mut controller = controller_with_policy();
+        controller.cfg.faps = true;
+        controller.fps_gears = vec![60.0, 90.0];
+        controller.current_target_fps = 60.0;
+        controller.perf_index = 0.30;
+        for _ in 0..90 {
+            controller.fps_window.push(60.0);
+        }
+        for _ in 0..200 {
+            assert!(matches!(
+                controller.evaluate_gear(60.0, 60.0),
+                GearDecision::Hold
+            ));
+        }
     }
 }

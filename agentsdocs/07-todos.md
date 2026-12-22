@@ -64,12 +64,22 @@
   `batt_power_w`，先区分 GPU/引擎上限、探针漏帧与 ChiRi 供给后再决定是否改 `klbqm.yaml`。
 - [ ] **`com.Sunborn.SnqxExilium`（少女前线2：追放）FAS 已接入，待真机验收**：2026-12-23 按用户
   指示在 `normal/fas.yaml` 新增 `com.Sunborn.SnqxExilium: snqx`，新建 `normal/fas/snqx.yaml`
-  （候选 `fps_gears`/`target_fps` = `[30,60]`、`fps_margin: 3.0`、`perf_init: 0.50`、
-  `migration_cost_ns: 400000`、`core_temp_threshold: 0.0`，不启用 `perf_lock`、不改 `perf_ceil`）。
+  （`faps: true`，候选 `fps_gears`/`target_fps` = `[30,45,60,120]`、`fps_margin: 3.0`、
+  `perf_init: 0.50`、`migration_cost_ns: 400000`、`core_temp_threshold: 0.0`，不启用 `perf_lock`、
+  不改 `perf_ceil`）。
   现有 SM8750 套件 `1222-232612` 的 14m18s 全在 `mode=default`（858 snap / 7,979 tick、4.90W、
   CPU 62.3°C、GPU busy 均值 51.8%），无 FPS 采集；真机仍需在游戏内确认可选帧率，若确认有
-  90/120 档再在 `fps_gears`/`target_fps` 两处同步追加，并核验 `mode=fas`、FPS 列、开环/切档与功耗。
+  90/120 档再在 `fps_gears`/`target_fps` 两处同步追加，并核验 `mode=faps`、FPS 列、开环/切档与功耗。
   回退 = 删除 `fas.yaml` 对应行与 `snqx.yaml`。
+- [ ] **FAPS 零掉帧分支真机验收（dfm / klbqm / snqx）**：三款游戏的 `normal/fas/<app>.yaml` 已设
+  `faps: true`，`determine_mode` 应返回 `faps` 并写入 `current_mode.chr` / `status.csv` / `main_*`；
+  FAPS 禁止性能不足常规降档、稳态衰减、util 目标偏移与低 perf 启发式升档，有效地板固定 `perf_cold_boot`，
+  超预算帧应记 `faps-boost` / `faps-crit` 日志（保护周期内合并）并持续抬频（轻微缺口也须高于地板，严重缺口直达 `perf_ceil`）；
+  仅原生档满窗识别（120 帧、±4fps/8%）可改目标档。需在真机确认：
+  ① `mode=faps` 且无被误判回 `fas`/CLG；② KLBQM 90 目标不掉到 75/45，DFM 目标档稳定；
+  ③ 无 `faps-boost` 时 PID 衰减不得低于 `perf_cold_boot`，且不得走稳态衰减；④ `@S` 采样字段/频率不减，`@S build` 与 worker CPU 不退；
+  ⑤ 记录 `batt_power_w`、CPU/GPU 温度与 FPS 长尾，评估 0 容忍策略的功耗代价。若功耗不可接受，
+  先逐应用把 `faps: false` 回退到普通 FAS；`perf_ceil` 与内核 thermal 边界不得拆除。
 
 ### 2026-12-10 四包调度复核（已落地，待真机复核）
 

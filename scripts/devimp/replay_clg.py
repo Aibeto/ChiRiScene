@@ -26,7 +26,7 @@ def parse_rows(stream):
                 boundary = True
             continue
         counts["all_ticks"] += 1
-        if row.get("mode") == "fas":
+        if row.get("mode") in ("fas", "faps"):
             counts["fas_ticks"] += 1
         if row.get("mode") != "default":
             counts["nondefault_ticks"] += 1

@@ -21,6 +21,13 @@ class ReplayTests(unittest.TestCase):
         self.assertEqual(counts["nondefault_ticks"], 1)
         self.assertEqual(counts["fas_ticks"], 0)
 
+    def test_faps_ticks_count_as_fas_family_boundary(self):
+        text = HEADER + "01:00:00.000,tick,faps,-,big,0.5,0.4,hold,1401600,100,0\n"
+        rows, counts = replay.parse_rows(io.StringIO(text))
+        self.assertEqual(rows, [])
+        self.assertEqual(counts["nondefault_ticks"], 1)
+        self.assertEqual(counts["fas_ticks"], 1)
+
     def test_tick_duplicates_removed_but_distinct_clusters_retained(self):
         line = "01:00:00.000,tick,default,-,big,0.75,0.4,up,1401600,100,0\n"
         rows, counts = replay.parse_rows(io.StringIO(HEADER + line + line + line.replace(",big,", ",prime,")))

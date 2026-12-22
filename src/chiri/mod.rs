@@ -470,7 +470,7 @@ fn fas_delayed_exit_target(
     let determined = fas_last_determined_mode().unwrap_or_default();
     let snapshot_is_owner = snapshot
         .is_some_and(|snapshot| owner.is_some_and(|owner| snapshot.package.as_ref() == owner));
-    if snapshot_is_owner || determined.is_empty() || determined == "fas" {
+    if snapshot_is_owner || determined.is_empty() || crate::common::is_fas_mode(&determined) {
         return "default".to_string();
     }
     determined
@@ -2314,10 +2314,11 @@ fn apply_affinity_and_corectl(
     // 频率压制只由 CLG 的 scenemode 档（`Config.scenemode.cpu_load_governor`，perf_ceil/uclamp）承担。
     // fas 模式按 boost 处理：FAS 只负责调频，线程摆放沿用 boost 布局（top-app/foreground 收窄 prime∪big + 前台钉核 + core_ctl 保大核），与屏幕状态解耦
     // boost 只看 mode、不查 FAS 引擎是否活跃（冷却期与重激活间隙内布局照常生效）；省电型特调（boost_affinity=false）不走 boost：不收窄 cpuset、不保大核常在线
-    let boost = ((is_boost_mode(mode) && tuned_boost_affinity(config, mode)) || mode == "fas")
+    let boost = ((is_boost_mode(mode) && tuned_boost_affinity(config, mode))
+        || crate::common::is_fas_mode(mode))
         && !scene_mode_active;
     // top-app uclamp.max 放开的归属：特调由本函数按当前模式同步 Some(true)；fas 交给 fas_affinity_hook（None = 不干预）；其余 boost 模式 Some(false)，保证离开特调后不残留 100
-    let uclamp_override = if mode == "fas" {
+    let uclamp_override = if crate::common::is_fas_mode(mode) {
         None
     } else {
         Some(crate::common::is_special_mode(mode) && tuned_boost_affinity(config, mode))
@@ -2924,7 +2925,7 @@ pub fn start_scheduler_thread(
                 if !halted {
                     if is_fast_lock(&current_mode) {
                         fast_lock.init(current_mode == "frozen");
-                    } else if current_mode != "fas" {
+                    } else if !crate::common::is_fas_mode(&current_mode) {
                         let config_lock = config_clone.read().unwrap();
                         let clg_cfg = get_clg_cfg(&config_lock, &current_mode);
                         if clg_cfg.enabled {
@@ -3043,7 +3044,7 @@ pub fn start_scheduler_thread(
                             let pid = crate::monitor::app_detect::get_current_pid();
                             if is_fast_lock(&mode) {
                                 fast_lock.init(mode == "frozen");
-                            } else if mode == "fas" {
+                            } else if crate::common::is_fas_mode(&mode) {
                                 // 与 ModeChange 的 fas 分支同款重建：三 governor 互斥释放→ activate（内部复查白名单）→亲和 hook；失败回退 CLG default 并进入冷却
                                 ak_governor.release();
                                 fast_lock.release();
@@ -3188,7 +3189,7 @@ pub fn start_scheduler_thread(
                     } else if is_fast_lock(&current_mode) {
                         // 硬锁档（vector/frozen）不读 yaml 调参，仅需确保 CLG 未意外持有
                         if cpu_governor.is_active() { cpu_governor.release(); }
-                    } else if current_mode != "fas" {
+                    } else if !crate::common::is_fas_mode(&current_mode) {
                         // fas 模式下 CLG fallback 不参与热重载（FAS 配置编译期嵌入静态）
                         let clg_cfg = get_clg_cfg(&config_lock, &current_mode);
                         if clg_cfg.enabled {
@@ -3613,7 +3614,7 @@ pub fn start_scheduler_thread(
                     // PackageSwitch 兜底（事件丢失/启动即 fas 自愈）：1s 巡检一次，包名实际变化才触发热切换，天然幂等；借用检查限制与 arm 处各自内联
                     // 全时段生效（FAS 息屏保持接管）；app_detect 息屏不更新包名，稳态 no-op
                     if !halted
-                        && mode_clone.lock().unwrap().as_str() == "fas"
+                        && crate::common::is_fas_mode(mode_clone.lock().unwrap().as_str())
                         && !crate::common::fas_enabled()
                     {
                         // fas_enabled=false 且内存模式仍是 fas：上面的 1s 前哨已把模式写回
@@ -3636,7 +3637,9 @@ pub fn start_scheduler_thread(
                             }
                         }
                     } else if !halted
-                        && crate::monitor::app_detect::last_determined_mode() == "fas"
+                        && crate::common::is_fas_mode(
+                            &crate::monitor::app_detect::last_determined_mode(),
+                        )
                         && crate::common::fas_enabled()
                     {
                         // 一致快照 + owner 进程判据；只有新会话才受 cooldown 限制
@@ -3682,10 +3685,15 @@ pub fn start_scheduler_thread(
                                                 confirmed_window_focus = None;
                                                 pending_mode_after_fas = None;
                                                 fas_mgr.set_frame_feedback_enabled(is_screen_on);
-                                                *mode_clone.lock().unwrap() = "fas".to_string();
+                                                let target_mode = crate::common::fas_mode_for_package(
+                                                    cur_pkg,
+                                                )
+                                                .unwrap_or("fas");
+                                                *mode_clone.lock().unwrap() =
+                                                    target_mode.to_string();
                                                 affinity_mgr.clear_ai_eem_hysteresis_delta();
-                                                crate::logger::set_diag_mode("fas");
-                                                mode_file.write("fas");
+                                                crate::logger::set_diag_mode(target_mode);
+                                                mode_file.write(target_mode);
                                                 fas_affinity_hook(&mut affinity_mgr, &mut corectl_mgr, true,
                                                     snapshot.pid);
                                             }
@@ -3740,10 +3748,13 @@ pub fn start_scheduler_thread(
                                         confirmed_window_focus = None;
                                         pending_mode_after_fas = None;
                                         fas_mgr.set_frame_feedback_enabled(is_screen_on);
-                                        *mode_clone.lock().unwrap() = "fas".to_string();
+                                        let target_mode =
+                                            crate::common::fas_mode_for_package(cur_pkg)
+                                                .unwrap_or("fas");
+                                        *mode_clone.lock().unwrap() = target_mode.to_string();
                                         affinity_mgr.clear_ai_eem_hysteresis_delta();
-                                        crate::logger::set_diag_mode("fas");
-                                        mode_file.write("fas");
+                                        crate::logger::set_diag_mode(target_mode);
+                                        mode_file.write(target_mode);
                                         fas_affinity_hook(&mut affinity_mgr, &mut corectl_mgr, true,
                                             snapshot.pid);
                                     }
@@ -3771,7 +3782,8 @@ pub fn start_scheduler_thread(
                     }
                     // FAS 活跃时整体跳过 ChiRi 热保护：温控交由 FAS 引擎（内部独立刷新温度），cap 冻结在当前值；fas 模式但实例未活跃时照常生效，否则 CLG doze 期间将失去热保护
                     if !halted
-                        && !(mode_clone.lock().unwrap().as_str() == "fas" && fas_mgr.is_active())
+                        && !(crate::common::is_fas_mode(mode_clone.lock().unwrap().as_str())
+                            && fas_mgr.is_active())
                     {
                         let (enabled, batt_ladder, free_above) = {
                             let t = &config_clone.read().unwrap().thermal;
@@ -4123,7 +4135,9 @@ pub fn start_scheduler_thread(
                             if crate::common::is_special_mode(&current_mode) {
                                 // akmode 继续运行，CLG 保持释放状态
                                 log::info!("{}", t("scheduler-doze-special-keep"));
-                            } else if current_mode == "fas" && fas_mgr.is_active() {
+                            } else if crate::common::is_fas_mode(&current_mode)
+                                && fas_mgr.is_active()
+                            {
                                 // FAS 息屏保持接管：不释放实例、不切 CLG（与特调同语义）；FAS 失效（看门狗释放/初始化冷却）时走下方分支由 CLG 接管
                             } else {
                                 // 非特调模式：交回 CLG 处理深度睡眠；不可写低频锁——锁屏无帧事件时将永久锁死最低频
@@ -4203,7 +4217,7 @@ pub fn start_scheduler_thread(
                                 ak_governor.release();
                                 cpu_governor.release();
                                 fast_lock.init(current_mode == "frozen");
-                            } else if current_mode == "fas" {
+                            } else if crate::common::is_fas_mode(&current_mode) {
                                 // FAS 活跃：保持接管，亮屏不做任何恢复（CLG 绝不能接管 FAS 已接管的 CPU）；FAS 失效（冷却/异常）：激活 CLG default，这是退出 doze/scenemode 低性能配置的唯一恢复路径
                                 if !fas_mgr.is_active() {
                                     let clg_cfg = get_clg_cfg(&config_lock, "default");
@@ -4251,7 +4265,7 @@ pub fn start_scheduler_thread(
                         let Some(snapshot) = snapshot else { continue; };
                         let fas_ready = fas_package_ready(&package_name);
                         // FAS 同包返回与换游戏必须先于模式去重；已持有实例不受 cooldown 限制
-                        if mode == "fas" && fas_ready && fas_mgr.is_active() {
+                        if crate::common::is_fas_mode(&mode) && fas_ready && fas_mgr.is_active() {
                             let same_session = fas_mgr
                                 .owner_matches_process(pid, snapshot.process_starttime);
                             if same_session {
@@ -4290,7 +4304,7 @@ pub fn start_scheduler_thread(
                                 }
                             }
                         }
-                        if mode == "fas" && !fas_ready {
+                        if crate::common::is_fas_mode(&mode) && !fas_ready {
                             reconcile_fas_focus(&mut fas_mgr, &window_probe, &mut confirmed_window_focus,
                                 &mut pending_mode_after_fas, is_screen_on);
                             continue;
@@ -4305,14 +4319,19 @@ pub fn start_scheduler_thread(
                         )));
                         // 前台切换由 app_detect 直写 status.csv fg 行；ModeChange 仅模式变化时产生
 
-                        if old_mode != mode || (mode == "fas" && !fas_mgr.is_active()) {
+                        if old_mode != mode
+                            || (crate::common::is_fas_mode(&mode) && !fas_mgr.is_active())
+                        {
                             log::info!("{}", t_with_args("scheduler-mode-change-request", &fluent_args!(
                                 "old" => old_mode.clone(), "new" => mode.as_str(), "pkg" => package_name.as_str(), "temp" => temperature
                             )));
 
                             // FAS 延迟退出（15s）：fas → 非 fas 不立即切换——FAS 仍持有接管，延迟期内切回白名单应用由 activate 无缝续期，到期由 1s tick 按 pending_mode_after_fas 重新接管
                             // mode_clone 不动，否则出现文件写 default、FAS 还持着频率的中间态
-                            if old_mode == "fas" && mode != "fas" && fas_mgr.is_active() {
+                            if crate::common::is_fas_mode(&old_mode)
+                                && !crate::common::is_fas_mode(&mode)
+                                && fas_mgr.is_active()
+                            {
                                 fas_mgr.set_frame_feedback_enabled(false);
                                 fas_mgr.request_delayed_exit();
                                 pending_mode_after_fas = Some(mode.clone());
@@ -4359,7 +4378,7 @@ pub fn start_scheduler_thread(
                             }
 
                             // 屏幕状态不再影响 FAS 激活（息屏特殊分支已移除）
-                            if mode == "fas" {
+                            if crate::common::is_fas_mode(&mode) {
                                 // 防御复查：determine_mode 已门控白名单，此处兜底（不应发生）
                                 let fas_ready = fas_package_ready(&package_name);
                                 let in_cooldown = fas_cooldown_until.map_or(false, |until| Instant::now() < until);
@@ -4510,7 +4529,7 @@ pub fn start_scheduler_thread(
                             fas_mgr.set_frame_feedback_enabled(is_screen_on);
                             pending_mode_after_fas = None;
                         }
-                        if current_mode == "fas" && fas_mgr.is_active() {
+                        if crate::common::is_fas_mode(&current_mode) && fas_mgr.is_active() {
                             let switched = match fas_mgr.active_pkg() {
                                 Some(active) if active != package_name.as_str()
                                     || !fas_mgr.owner_matches_process(pid, snapshot.process_starttime) => {
@@ -4523,6 +4542,15 @@ pub fn start_scheduler_thread(
                                             window_probe.invalidate();
                                             confirmed_window_focus = None;
                                             fas_mgr.set_frame_feedback_enabled(is_screen_on);
+                                            let target_mode =
+                                                crate::common::fas_mode_for_package(&package_name)
+                                                    .unwrap_or("fas");
+                                            if current_mode != target_mode {
+                                                *mode_clone.lock().unwrap() =
+                                                    target_mode.to_string();
+                                                crate::logger::set_diag_mode(target_mode);
+                                                mode_file.write(target_mode);
+                                            }
                                             fas_affinity_hook(&mut affinity_mgr, &mut corectl_mgr, true, pid);
                                             true
                                         } else {
@@ -4829,7 +4857,7 @@ pub fn start_scheduler_thread(
                                 // 硬锁档（vector 锁最高/frozen 锁最低）不读 yaml 参数，仅确保 CLG 未意外启动
                                 // frozen 必须进这一支：落到下面 else 会 fast_lock.release() 放掉刚锁上的最低频
                                 if cpu_governor.is_active() { cpu_governor.release(); }
-                            } else if current_mode != "fas" {
+                            } else if !crate::common::is_fas_mode(&current_mode) {
                                 // 非特调/非极速模式：释放 fast_lock 由 CLG 接管（fas 不参与热重载，配置编译期嵌入）
                                 ak_governor.release();
                                 fast_lock.release();
@@ -4935,7 +4963,7 @@ pub fn start_scheduler_thread(
                     } else if is_fast_lock(&current_mode) {
                         // vector/frozen 档不能漏：不注册 CLG（get_mode 返回 None → enabled=false），漏掉即零接管
                         fast_lock.init(current_mode == "frozen");
-                    } else if current_mode != "fas"
+                    } else if !crate::common::is_fas_mode(&current_mode)
                         && !crate::common::is_special_mode(&current_mode)
                     {
                         let config_lock = config_clone.read().unwrap();

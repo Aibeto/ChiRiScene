@@ -961,7 +961,7 @@ impl FeatureBasis {
             .map(|v| v.clamp(0.0, 0.1) / 0.1);
         let mode_clg = matches!(input.mode.as_str(), "reduce" | "default" | "boost");
         let mode_tuned = crate::common::is_special_mode(&input.mode);
-        let mode_fas = input.mode == "fas";
+        let mode_fas = crate::common::is_fas_mode(&input.mode);
         let mode_fast = matches!(input.mode.as_str(), "vector" | "frozen");
         Self {
             discharging,

@@ -294,6 +294,7 @@ export default {
   'mode.scenemode': '息屏场景',
   // 'mode.scenemode.desc': '屏幕熄灭超时后进入的低功耗场景（独立息屏轴，不产生模式值）',
   'mode.fas': 'FAS',
+  'mode.faps': 'FAPS',
   // 'mode.fas.desc': '帧率感知调度',
   'mode.special': '特调',
   // 'mode.special.desc': '白名单应用专用调度',

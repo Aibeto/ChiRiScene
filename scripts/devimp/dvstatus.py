@@ -9,7 +9,8 @@ daemon.log：
   （已知坑 10）；daemon.log 的文本带这两类字符。
 - 模块版本行（`[Main] 模块版本:`，A06 起有）；启动序列界标（`统一启动中`），
   重启会把热状态重置为 cap=100 → **cap 序列不可跨重启连读**。
-- FAS 证据（`fas-gear-switch` / `fas-low-perf-upgrade` / `gear_state` / `policy_controller`）。
+- FAS/FAPS 证据（`fas-gear-switch` / `fas-low-perf-upgrade` / `fas-faps-enabled` /
+  `gear_state` / `policy_controller` / `mode=faps`）。
 - 看门狗状态（watchdog.pid 是否被 logger 报缺失）、`logger-log-restart-suppressed` 与打包告警。
 
 status.csv（权威的充放电信号）：
@@ -35,8 +36,8 @@ STATUS_COLS = ("timestamp,type,mode,package,charge,screen_on,batt_temp,cpu_temp,
                "batt_voltage_v,batt_current_ma,batt_power_w,wakeups,migrations,freq_trans,fps").split(",")
 SI = dc.index_map(STATUS_COLS)
 
-FAS_MARKERS = ("fas-gear-switch", "fas-low-perf-upgrade", "gear_state", "policy_controller",
-               "fas_activate", "mode=fas")
+FAS_MARKERS = ("fas-gear-switch", "fas-low-perf-upgrade", "fas-faps-enabled", "gear_state",
+               "policy_controller", "fas_activate", "mode=fas", "mode=faps")
 DEGRADED = ("charge 方向（充放电判定）", "fps（FAS 帧率证据）", "FAS 接管证据（daemon.log）",
             "PowerAVG", "热压制事件（daemon.log 的启动/重启界标）")
 
@@ -126,7 +127,7 @@ def status_report(paths):
             rows += 1
             direction = record.get("charge") or "-"
             mode = record.get("mode") or "-"
-            fas_mode_rows += mode == "fas"
+            fas_mode_rows += mode in ("fas", "faps")
             charge[direction] += 1
             power = dc.num(record.get("batt_power_w"))
             if power is not None:
@@ -154,7 +155,7 @@ def status_report(paths):
     out.append("")
     fps_clean = [x for x in fps_rows if x is not None]
     out.append(f"  fps 列: 非空行 {len(fps_clean)} / 总 {rows}")
-    out.append(f"  mode=fas 样本: {fas_mode_rows}；mode 不是实例/帧源归属的完整证明")
+    out.append(f"  mode=fas/faps 样本: {fas_mode_rows}；mode 不是实例/帧源归属的完整证明")
     if fps_clean:
         out.append(f"    avg={dc.avg(fps_clean):.2f} p50={dc.pct(fps_clean, .5):.2f} "
                    f"p95={dc.pct(fps_clean, .95):.2f} min={min(fps_clean):.2f} max={max(fps_clean):.2f}")

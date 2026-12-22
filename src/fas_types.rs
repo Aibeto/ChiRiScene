@@ -213,6 +213,12 @@ pub struct FasRulesConfig {
     /// 内核热限频（thermal_cap）仍然生效，安全边界不变。
     #[serde(default)]
     pub perf_lock: bool,
+
+    /// FAPS（FAS 零掉帧分支，缺省关闭）：开启后 `determine_mode` 报告为 `faps`，
+    /// 有效地板固定为 `perf_cold_boot`，禁止性能不足降档、稳态衰减与 util 目标偏移；
+    /// 帧缺口持续抬频，严重缺口直接抬到 `perf_ceil`。
+    #[serde(default)]
+    pub faps: bool,
 }
 
 pub fn default_fps_gears() -> Vec<f32> {
@@ -522,6 +528,7 @@ impl Default for FasRulesConfig {
             migration_cost_ns: None,
             util_cap_divisor: d_util_cap_divisor(),
             perf_lock: false,
+            faps: false,
         }
     }
 }

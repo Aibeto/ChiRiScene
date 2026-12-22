@@ -38,14 +38,17 @@ PW_SANITY_MAX_W = 20.0
 # FAS 延迟退出窗口（2026-10-16 加标记）：daemon 在白名单应用失去前台后不立即退出 FAS，
 # 残留 deactivate_delay_secs（新构建缺省 3s，2026-10-16 由 15s 改；旧包仍按 15s 判，
 # 见 src/fas_types.rs::d_fas_exit_delay）——窗口内
-# mode 列仍为 fas 但前台已是新包（淘宝/launcher 等），按 mode 归因会把这段功耗记到
-# 新包名下（logd_1016-165413 实测 26 样本 0.2%）。标记规则：mode==fas 且包名不在
-# FAS 白名单，且该包 fas 样本距上一白名单包末样本 ≤ FAS_EXIT_WINDOW_SECS。
+# mode 列仍为 fas/faps 但前台已是新包（淘宝/launcher 等），按 mode 归因会把这段功耗记到
+# 新包名下（logd_1016-165413 实测 26 样本 0.2%）。标记规则：mode∈FAS_MODES 且包名不在
+# FAS 白名单，且该包 FAS 样本距上一白名单包末样本 ≤ FAS_EXIT_WINDOW_SECS。
 FAS_WHITELIST = {
     "com.hypergryph.endfield", "com.levelinfinite.sgameGlobal",
     "com.tencent.tmgp.sgame", "com.tencent.tmgp.speedmobile",
     "com.tencent.lolm", "com.tencent.tmgp.dfm",
+    "com.happyelements.silverpalace", "com.idreamsky.klbqm",
+    "com.Sunborn.SnqxExilium",
 }
+FAS_MODES = {"fas", "faps"}
 # 刻意保守取值 15s（≠ rust 侧 d_fas_exit_delay() 的 3s 新缺省）：旧包未升级仍按 15s 判，
 # 取大者才不会把旧包的退出窗口样本漏掉（取小会漏标，取大只是多标几个样本）
 FAS_EXIT_WINDOW_SECS = 15.0
@@ -61,10 +64,10 @@ def _secs(row):
 
 
 def mark_fas_exit_windows(rows):
-    """[1]/[7] 前，给延迟退出窗口内的 fas 残留行打 `_fas_exit` 标记。
+    """[1]/[7] 前，给延迟退出窗口内的 fas/faps 残留行打 `_fas_exit` 标记。
 
-    判定（行序 = 批次内采样序）：mode==fas 且包名不在白名单，且该包首个 fas 样本
-    距上一白名单包最后一个 fas 样本 ≤ FAS_EXIT_WINDOW_SECS → 本包连续 fas 段
+    判定（行序 = 批次内采样序）：mode∈FAS_MODES 且包名不在白名单，且该包首个 FAS 样本
+    距上一白名单包最后一个 FAS 样本 ≤ FAS_EXIT_WINDOW_SECS → 本包连续 FAS 段
     （直到白名单包重新出现，且每行仍须落在窗口内）整段标记。
     """
     rows = list(rows)
@@ -79,22 +82,22 @@ def mark_fas_exit_windows(rows):
                                    and ts < last_whitelist_ts):
             last_whitelist_ts = None
         prev_batch = batch
-        if mode == "fas" and pkg in FAS_WHITELIST:
+        if mode in FAS_MODES and pkg in FAS_WHITELIST:
             last_whitelist_ts = ts
             continue
-        if mode == "fas" and pkg and pkg != "-" and pkg not in FAS_WHITELIST:
+        if mode in FAS_MODES and pkg and pkg != "-" and pkg not in FAS_WHITELIST:
             in_window = (last_whitelist_ts is not None and ts is not None
                          and 0 <= ts - last_whitelist_ts <= FAS_EXIT_WINDOW_SECS)
             if in_window:
                 r["_fas_exit"] = True
-                # 向后延续本包连续 fas 段：包名相同、mode 仍 fas、且不超出窗口
+                # 向后延续本包连续 FAS 段：包名相同、mode 仍属 FAS、且不超出窗口
                 # （时间断裂/跨包切换即停，防止长时间段落被错误延续标记）
                 for j in range(i + 1, len(rows)):
                     b2, r2 = rows[j]
                     m2 = (r2.get("mode") or "-").strip()
                     p2 = (r2.get("package") or "").strip()
                     ts2 = _secs(r2)
-                    if (m2 == "fas" and p2 == pkg and ts2 is not None and ts is not None
+                    if (m2 in FAS_MODES and p2 == pkg and ts2 is not None and ts is not None
                             and 0 <= ts2 - ts <= FAS_EXIT_WINDOW_SECS):
                         r2["_fas_exit"] = True
                     else:
@@ -282,7 +285,7 @@ def status_report(paths, rows):
     if exit_n:
         detail = ", ".join(f"{p} {c}行" for p, c in exit_pkgs.most_common())
         out.append(f"#     [!] FAS 延迟退出窗口残留 {exit_n} 行 / {exit_w / 3600.0:.4f} Wh"
-                   f"（mode=fas 但前台已切走，daemon deactivate_delay 内；勿记入该包 fas 归因）: {detail}")
+                   f"（mode=fas/faps 但前台已切走，daemon deactivate_delay 内；勿记入该包 FAS 归因）: {detail}")
     out.append("")
     out.append("# [2] 放电段 按 package 汇总（跨 mode；归因看这张表）")
     out.append(f"{'package':28s} {'n':>6s} {'avg W':>6s} {'p50':>5s} {'p95':>6s} {'max':>6s} "

@@ -3183,6 +3183,10 @@ mod tests {
         assert!(!log_overrun_allowed(Some("fas ")));
         assert!(!log_overrun_allowed(Some("  fas  ")));
         assert!(!log_overrun_allowed(Some("fas")));
+        assert!(
+            !log_overrun_allowed(Some("faps")),
+            "FAPS 同属 FAS 家族，日志超限时同样必须拦下"
+        );
         // 空字符串同样走「放行」：文件在但内容为空 = 读不到
         assert!(log_overrun_allowed(Some("")));
     }

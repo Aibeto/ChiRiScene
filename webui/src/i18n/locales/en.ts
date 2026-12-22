@@ -303,6 +303,7 @@ export default {
   // 'mode.scenemode.desc':
   // 'Low-power state entered after the screen-off timeout (separate screen axis; no mode value is produced)',
   'mode.fas': 'FAS',
+  'mode.faps': 'FAPS',
   // 'mode.fas.desc': 'Frame-aware scheduling',
   'mode.special': 'Tuned',
   // 'mode.special.desc': 'Dedicated scheduling for whitelisted apps',

@@ -200,6 +200,8 @@
 
 ### WebUI
 
+- **FAPS 模式展示（2026-12-23）**：`current_mode.chr` 为 `faps` 时 `data/mode.ts::describeMode` 仍归入 `ModeKind: 'fas'`（家族位保持 FAS），`labelKey: 'mode.faps'` 显示 `FAPS`；`mode.fas`/`mode.faps` 两套 locale 必须同步。规则页白名单标签仍为 `FAS · config`（只读），FAPS 归属由 `normal/fas/<app>.yaml::faps: true` 决定。
+
 - 分层（上层只依赖下层接口）：`kernel/ksu.ts`（原生注入的 ksu.\* 桥，逐 API 能力探测、缺失时降级）→ `kernel/shell.ts`（可注入 `ShellRunner`，dev 预览与单测注入 `dev/mock-shell.ts`）→ `contract/`（paths 路径安全校验 / read 三分类读取 / meta 读写 / **lab 实验室读写** / daemon 心跳（LiveTime.chr）存活探测与关闭调度 / sources 设备形态与只读源）→ `data/`（纯解析：status-csv 22 列、daemon-log、mode、whitelists、rules、apps、**lab**）→ `views/` 四屏 + 二级页。不硬编码路径；读配置前先读 `active_config.chr` 确定实际生效文件（`contract/sources.ts`）。
 
 - 路由分两级（`router.svelte.ts`）：`VIEW_IDS` 四项进底部导航，二级视图（当前只有 `lab` 实验室，从配置页底部进入）不占导航位但同样有 hash（`#/lab`），刷新与后退行为一致；导航高亮用 `navOwner()` 回落到父视图（`SUB_OF`）。新增二级页要同时改 `RouteId`、`ROUTE_IDS`、`SUB_OF` 与 `App.svelte` 的视图分支。

@@ -654,19 +654,17 @@ fn determine_mode(
     let global_mode: String =
         crate::common::lab_global_mode().unwrap_or_else(|| config.global_mode.clone());
 
-    // FAS 白名单最高优先（ChiRi 专属）：命中且应用配置可用即进 fas 模式，不受 rules.yaml app_modes/global_mode 影响
+    // FAS 白名单最高优先（ChiRi 专属）：命中且应用配置可用即进 fas/faps 模式，不受 rules.yaml app_modes/global_mode 影响
     if chiri && crate::common::fas_available() {
-        if let Some(cfg_name) = crate::common::fas_whitelist_entry(current_package) {
-            if crate::common::fas_app_config(cfg_name).is_some() {
-                debug!(
-                    "{}",
-                    t_with_args(
-                        "app-detect-fas-fallback",
-                        &fluent_args!("pkg" => current_package)
-                    )
-                );
-                return "fas".to_string();
-            }
+        if let Some(mode) = crate::common::fas_mode_for_package(current_package) {
+            debug!(
+                "{}",
+                t_with_args(
+                    "app-detect-fas-fallback",
+                    &fluent_args!("pkg" => current_package, "mode" => mode)
+                )
+            );
+            return mode.to_string();
         }
     }
 

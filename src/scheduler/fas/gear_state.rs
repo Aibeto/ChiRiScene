@@ -56,7 +56,11 @@ impl FasController {
         // 拿到 None 就退回常规确认流，与「帧率正常不需降档」在 status.csv 上同形；每帧调用，故门控 debug
         let count = self.fps_window.count();
         let stddev = self.fps_window.stddev();
-        if count < 20 {
+        // FAPS 零掉帧：原生档降档需要完整窗口且更严格的稳定性/贴近度，避免把性能不足误认成游戏原生低档
+        let min_count = if self.cfg.faps { 120 } else { 20 };
+        let jitter_ratio = if self.cfg.faps { 0.08 } else { 0.10 };
+        let match_gap = if self.cfg.faps { 4.0 } else { 8.0 };
+        if count < min_count {
             if log::log_enabled!(log::Level::Debug) {
                 debug!(
                     "{}",
@@ -64,7 +68,7 @@ impl FasController {
                         "fas-native-gear-skip-samples",
                         &fluent_args!(
                             "count" => count.to_string(),
-                            "need" => "20".to_string(),
+                            "need" => min_count.to_string(),
                             "avg" => format!("{:.1}", avg_fps)
                         )
                     )
@@ -72,13 +76,11 @@ impl FasController {
             }
             return None;
         }
-        if avg_fps > 5.0 && stddev < avg_fps * 0.10 {
-            let hit = self
-                .fps_gears
-                .iter()
-                .rev()
-                .copied()
-                .find(|&g| g < self.current_target_fps - 0.5 && (avg_fps - g).abs() < 8.0);
+        if avg_fps > 5.0 && stddev < avg_fps * jitter_ratio {
+            let hit =
+                self.fps_gears.iter().rev().copied().find(|&g| {
+                    g < self.current_target_fps - 0.5 && (avg_fps - g).abs() < match_gap
+                });
             // [silent-return] 样本与抖动都达标却没有档位落在 ±8fps 内：既判不出原生档也无常规降档依据
             // 这种「差一点命中」最易被误判成降档链路失效，故单独落一条
             if hit.is_none() && log::log_enabled!(log::Level::Debug) {
@@ -104,7 +106,7 @@ impl FasController {
                         &fluent_args!(
                             "avg" => format!("{:.1}", avg_fps),
                             "stddev" => format!("{:.1}", stddev),
-                            "limit" => format!("{:.1}", avg_fps * 0.10)
+                            "limit" => format!("{:.1}", avg_fps * jitter_ratio)
                         )
                     )
                 );
@@ -203,7 +205,7 @@ impl FasController {
             if overshoot > 1.35
                 && self.fps_window.count() >= 15
                 && recent30 > tfps * 1.2
-                && self.perf_index < 0.45
+                && (self.cfg.faps || self.perf_index < 0.45)
                 && !self.downgrade_boost_active
             {
                 let ref_fps = self.fps_window.recent_mean(15).max(avg_fps);
@@ -249,7 +251,8 @@ impl FasController {
                             dampen: scale_frames(self.cfg.gear_dampen_frames, next),
                         };
                     }
-                } else if !strong_reentry
+                } else if !self.cfg.faps
+                    && !strong_reentry
                     && modest_gap
                     && avg_fps >= tfps - 5.0
                     && self.perf_index < 0.50
@@ -266,7 +269,8 @@ impl FasController {
                     }
                 // 低 perf 稳帧升档路径：打破「频率被压住 → 帧率上不去 → 升不了档」死锁
                 // perf 低说明频率有余量，稳帧跑满当前目标即使 recent30 未达 next-10 也给机会；门槛 0.40
-                } else if !strong_reentry
+                } else if !self.cfg.faps
+                    && !strong_reentry
                     && modest_gap
                     && avg_fps >= tfps - 2.0
                     && self.perf_index < 0.40
@@ -338,6 +342,12 @@ impl FasController {
                         perf: 0.55,
                         dampen: scale_frames(30, native),
                     };
+                }
+                // FAPS：性能不足不降目标档，只保留上面的原生档识别；后续由 PID/Jank 立即抬频保帧
+                if self.cfg.faps {
+                    self.cancel_boost();
+                    self.downgrade_confirm_frames = 0;
+                    return GearDecision::Hold;
                 }
                 let is_extreme = avg_fps < tfps * 0.40
                     && self.fps_window.count() >= 10
