@@ -297,6 +297,7 @@ fn reconcile_fas_focus(
         manager.owner_matches_process(snapshot.pid, snapshot.process_starttime)
     }) && owner_process_alive;
     let raw_foreground = fas_raw_foreground_package();
+    let focus_generation = manager.focus_generation();
     let owner_allowed = fas_package_ready(&owner);
     let foreground_is_owner = snapshot
         .as_ref()
@@ -322,7 +323,7 @@ fn reconcile_fas_focus(
     let make_request = |source: crate::monitor::FrameSource| WindowRequest {
         package: owner.clone(),
         pid: source.pid,
-        generation: source.generation,
+        generation: focus_generation,
         foreground: raw_foreground.to_string(),
     };
     let Some(source) = manager.frame_source() else {
@@ -346,13 +347,10 @@ fn reconcile_fas_focus(
                 .map(|(_, observed_at)| *observed_at)
         });
     // 帧率当前可否取到（`frame_feedback` 使能 + 已过预热 + 最近一帧未超 FRAME_FEEDBACK_STALE=500ms）：阻止叠加窗口（输入法/小窗/帧率悬浮窗）→ VisibleUnfocused 误判为仅调频
-    // 它不介入 Hidden/Unknown 的退出路径；读取位置是硬约束，必须早于下面那次暂停反馈，否则 `last_frame_at` 不再更新、本判据恒为 false
+    // 它不介入 Hidden/Unknown 的退出路径；读取位置是硬约束，必须早于下面任何可能暂停反馈的分支，否则 `last_frame_at` 不再更新、本判据恒为 false
     let frame_feedback_active = manager.frame_feedback_active();
-    // 非 Focused 结果会先暂停反馈，缓存只在 fresh Focused 时保留；例外：帧源仍在供帧时不抢先暂停
-    // 抢先暂停会 bump generation 并 `reset_frame_feedback()`，使本次观测取不到（evidence=None → Grace），预热计数也被重置；不抢先暂停不改变任何终态
-    if previous_focus.is_none() && !frame_feedback_active {
-        manager.set_frame_feedback_enabled(false);
-    }
+    // 不得因 warmup/stale 抢先暂停反馈：那会 bump generation 并 reset_frame_feedback，令预热反复归零；
+    // 只有下面 Focused / LoadOnly / Grace 的最终决策才能切换反馈。
     let Some(source) = manager.frame_source() else {
         return;
     };
@@ -1765,7 +1763,7 @@ fn clk_tck() -> f32 {
     })
 }
 
-// 线程所在核 processor 由 affinity::sample_one_tid 同一次 stat 读取顺带解析，不单独读 /proc/<tid>/stat
+// 线程所在核 processor 由 affinity::sample_one_tid 同一次 `task/<tid>/stat` 读取顺带解析，不单独读 stat
 
 /// 核占用掩码 hex 位图：`read_tid_mask` 给出允许核列表（如 0..7 全核），转成位图 hex（8 核全占 = `ff`）；查不到（线程消亡等）写 `-`
 fn mask_hex(pid: i32, costs: &mut Option<diag_build_cost::BuildCostStats>) -> String {

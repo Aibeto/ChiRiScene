@@ -256,6 +256,7 @@ pub enum WindowVisibility {
 pub struct WindowRequest {
     pub package: String,
     pub pid: u32,
+    /// 焦点会话代际（`FasManager::focus_generation`）：不随帧反馈暂停/恢复变化。
     pub generation: u64,
     pub foreground: String,
 }
