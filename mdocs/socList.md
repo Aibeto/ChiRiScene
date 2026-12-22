@@ -63,9 +63,9 @@
 | sm8250   | Snapdragon 865           | 就绪     | 116,128     | - [x]      | - [ ]  | -                                     |
 | sm8350   | Snapdragon 888           | 就绪     | -           | - [x]      | - [ ]  | -                                     |
 | sm8475   | Snapdragon 8+ Gen 1      | 测试     | -           | - [ ]      | - [ ]  | -                                     |
-| sm8550   | Snapdragon 8 Gen 2       | 适配     | 631,490,980 | - [x]      | - [ ]  | PHB110 / PGEM10 / 2210132C / MEIZU 20 |
+| sm8550   | Snapdragon 8 Gen 2       | 适配     | 632,694,209 | - [x]      | - [ ]  | PHB110 / PGEM10 / 2210132C / MEIZU 20 |
 | sm8650   | Snapdragon 8 Gen 3       | 测试     | 47,820,937  | - [x]      | - [ ]  | PJX110                                |
-| sm8750   | Snapdragon 8 Elite       | 测试     | 16,665,188  | - [x]      | - [ ]  | 2410DPN6CC                            |
+| sm8750   | Snapdragon 8 Elite       | 测试     | 17,537,509  | - [x]      | - [ ]  | 2410DPN6CC                            |
 | sm8850   | Snapdragon 8 Elite Gen 5 | 测试     | -           | - [x]      | - [ ]  | popsicle                              |
 
 ### sm8550 2026-12-10 四包复核（PHB110 / 50302）

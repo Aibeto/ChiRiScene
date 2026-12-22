@@ -152,8 +152,8 @@ impl FasManager {
                 self.focus_generation = self.generation;
                 inst.controller.set_game(pid, pkg);
                 inst.controller.reset_frame_feedback();
-                // 新会话（PID 替换）同样重置开环沿状态：reset_frame_feedback 使 warmup_remaining>0，
-                // 该会话开局即 uses_load_control()=true；不复位则上一会话残留的 was_open_loop=true 会把这条沿吞掉
+                // 新会话（PID 替换）同样重置开环沿状态：reset_frame_feedback 会给首帧 500ms 启动宽限，
+                // 但若上一会话以 was_open_loop=true 结束，不复位会把新会话首帧误报成“恢复”
                 self.was_open_loop = false;
                 self.open_loop_since = None;
                 self.open_loop_notified = false;
@@ -259,7 +259,7 @@ impl FasManager {
             return;
         };
         self.exit_deadline = None;
-        // 会话拆除即复位开环沿状态：否则上一会话在开环态收尾后，下一会话「开局即开环」（warmup_remaining>0 使 uses_load_control() 恒为 true）时 false→true 沿永不触发
+        // 会话拆除即复位开环沿状态：否则上一会话在开环态收尾后，下一会话首帧会被误报为一次“恢复”
         // 通知与 [fas] warn 一并静默（对齐 controller.rs 的 load_only_warned = false）
         self.was_open_loop = false;
         self.open_loop_since = None;
@@ -440,7 +440,7 @@ impl FasManager {
             inst.controller.update_load_control();
             // 开环状态机：翻转沿只开始/结束计时，通知等「持续 >= OPEN_LOOP_NOTIFY_AFTER」再发一次
             // 本函数每个负载事件（40/160ms）调用一次，计时精度足够，不需要额定时器
-            let open_loop = inst.controller.uses_load_control();
+            let open_loop = inst.controller.frame_feedback_silent();
             match (open_loop, self.was_open_loop) {
                 (true, false) => {
                     self.open_loop_since = Some(Instant::now());

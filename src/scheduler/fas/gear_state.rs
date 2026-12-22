@@ -43,6 +43,14 @@ impl FasController {
         DOWNGRADE_TRIGGER_GAP_FPS.max(target_fps * DOWNGRADE_TRIGGER_RATIO)
     }
 
+    /// 刚从该档降下来且仍在退避窗口内：再次升回该档必须拿到更强帧率证据，
+    /// 不允许低 perf 启发式在约 50fps 时把 45 档反复抬回 60 档。
+    fn recently_downgraded_from(&self, gear: f32) -> bool {
+        self.last_downgrade_at
+            .is_some_and(|at| at.elapsed() < DOWNGRADE_BACKOFF_RESET)
+            && (self.last_downgrade_from_fps - gear).abs() < 1.0
+    }
+
     pub(super) fn detect_native_gear(&self, avg_fps: f32) -> Option<f32> {
         // [silent-return] 两处 None 提前返回与一次空匹配都是静默失效：调用方（evaluate_gear 降档段）
         // 拿到 None 就退回常规确认流，与「帧率正常不需降档」在 status.csv 上同形；每帧调用，故门控 debug
@@ -222,9 +230,11 @@ impl FasController {
                 let modest_gap = next - tfps <= 30.0;
                 // 原生档已确认时，必须同时看到长/短窗都真正接近下一档才允许退出；
                 // 否则 45fps 原生锁会在 50fps 噪声边界上反复 45↔60。
-                let normal_upgrade_ready = if native_locked {
+                let recently_downgraded = self.recently_downgraded_from(next);
+                let strong_reentry = native_locked || recently_downgraded;
+                let normal_upgrade_ready = if strong_reentry {
                     recent30 >= next - RECOVERY_HYSTERESIS_FPS
-                        && avg_fps >= next - DOWNGRADE_TRIGGER_GAP_FPS
+                        && avg_fps >= next - RECOVERY_HYSTERESIS_FPS
                 } else {
                     recent30 >= next - DOWNGRADE_TRIGGER_GAP_FPS && avg_fps >= tfps * 0.9
                 };
@@ -239,7 +249,7 @@ impl FasController {
                             dampen: scale_frames(self.cfg.gear_dampen_frames, next),
                         };
                     }
-                } else if !native_locked
+                } else if !strong_reentry
                     && modest_gap
                     && avg_fps >= tfps - 5.0
                     && self.perf_index < 0.50
@@ -256,7 +266,7 @@ impl FasController {
                     }
                 // 低 perf 稳帧升档路径：打破「频率被压住 → 帧率上不去 → 升不了档」死锁
                 // perf 低说明频率有余量，稳帧跑满当前目标即使 recent30 未达 next-10 也给机会；门槛 0.40
-                } else if !native_locked
+                } else if !strong_reentry
                     && modest_gap
                     && avg_fps >= tfps - 2.0
                     && self.perf_index < 0.40

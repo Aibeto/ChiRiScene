@@ -21,6 +21,9 @@ pub struct FasController {
     pub(super) frame_feedback_enabled: bool,
     pub(super) warmup_remaining: u32,
     pub(super) last_frame_at: Option<Instant>,
+    /// 最近一次 `reset_frame_feedback()` 时刻：warmup 等待首批帧时用 500ms 有界窗口区分
+    /// “刚开始预热”与“真的没有帧”，避免激活瞬间被误报为帧反馈静默/开环。
+    pub(super) feedback_started_at: Instant,
     pub(super) cfg: FasRulesConfig,
     pub(super) fps_margin: f32,
 
@@ -122,6 +125,7 @@ impl FasController {
             frame_feedback_enabled: true,
             warmup_remaining: FRAME_FEEDBACK_WARMUP_FRAMES,
             last_frame_at: None,
+            feedback_started_at: Instant::now(),
             fps_margin: 3.0,
             perf_index: cfg.perf_init,
             pid: pid_ctrl,
@@ -225,6 +229,7 @@ impl FasController {
         self.foreground_max_util = 0.0;
         self.downgrade_boost_perf_saved = 0.0;
         self.last_frame_at = None;
+        self.feedback_started_at = Instant::now();
         self.warmup_remaining = FRAME_FEEDBACK_WARMUP_FRAMES;
         self.init_time = Instant::now()
             .checked_sub(std::time::Duration::from_millis(
@@ -242,6 +247,19 @@ impl FasController {
             || self
                 .last_frame_at
                 .is_none_or(|timestamp| timestamp.elapsed() >= FRAME_FEEDBACK_STALE)
+    }
+
+    /// 用于错误日志与开环通知的“真正静默”判据：反馈被显式关闭，或最近有效帧超过 500ms；
+    /// warmup 刚开始且尚无首帧时只给 500ms 启动窗口，不把正常预热算成静默/开环。
+    /// 注意 `uses_load_control()` 仍包含 warmup（那段时间频率仍按负载控制）。
+    pub(crate) fn frame_feedback_silent(&self) -> bool {
+        if !self.frame_feedback_enabled {
+            return true;
+        }
+        match self.last_frame_at {
+            Some(timestamp) => timestamp.elapsed() >= FRAME_FEEDBACK_STALE,
+            None => self.feedback_started_at.elapsed() >= FRAME_FEEDBACK_STALE,
+        }
     }
 
     /// 帧反馈是否**当前可用**（= `uses_load_control()` 取反）：已启用、已过预热且最近一帧未过期（`FRAME_FEEDBACK_STALE=500ms`）
@@ -262,7 +280,8 @@ impl FasController {
         let was_holding = self.thermal_hold;
         self.update_thermal_hold();
         let load_only = self.uses_load_control();
-        if load_only && !self.load_only_warned {
+        let frame_silent = self.frame_feedback_silent();
+        if frame_silent && !self.load_only_warned {
             self.load_only_warned = true;
             // [log] 开环 = FAS 功能性失效（档位/卡顿/保护全停摆），按 error 级落盘；用户通知与 [fas] warn 由 src/chiri/fas_manager.rs 的 on_load_update 翻转沿发，本处只做 error 级留痕
             // 本 flag 使 error/info 仅在翻转沿各打一行防逐帧重复，两条记录链勿删任一条；fas-loop-open 文案（zh/en）不含 $secs，勿再传无用实参
@@ -273,7 +292,7 @@ impl FasController {
                     &fluent_args!("pkg" => self.current_package.as_str())
                 )
             );
-        } else if !load_only && self.load_only_warned {
+        } else if !frame_silent && self.load_only_warned {
             self.load_only_warned = false;
             info!(
                 "{}",
@@ -750,6 +769,56 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn downgraded_gear_reentry_ignores_weak_frames_and_low_perf_heuristics() {
+        let mut controller = controller_with_policy();
+        controller.fps_gears = vec![30.0, 45.0, 60.0];
+        controller.current_target_fps = 60.0;
+        controller.perf_index = 0.45;
+        for _ in 0..20 {
+            controller.fps_window.push(45.5);
+        }
+        let GearDecision::Downgrade {
+            target,
+            perf,
+            dampen,
+        } = controller.evaluate_gear(45.5, 45.5)
+        else {
+            panic!("stable 45fps should downgrade 60 to 45");
+        };
+        controller.do_gear_switch(target, perf, dampen);
+        // 模拟真实 1222-233948：普通降档未命中 native（窗口抖动），退避冷却过期后
+        // 45 档在约 50fps 上停留；弱升档路径不得把它反复抬回 60。
+        controller.upgrade_cooldown = 0;
+        controller.perf_index = 0.30;
+        controller.fps_window.clear();
+        for _ in 0..90 {
+            controller.fps_window.push(50.0);
+        }
+        for _ in 0..240 {
+            assert!(
+                matches!(controller.evaluate_gear(50.0, 50.0), GearDecision::Hold),
+                "45→60 needs >=55fps evidence after a 60→45 downgrade"
+            );
+        }
+        assert_eq!(controller.current_target_fps, 45.0);
+
+        // 真正达到下一档附近（55+）后才允许重新进去，并保留真实超帧快车道。
+        controller.upgrade_confirm_frames = 0;
+        controller.fps_window.clear();
+        for _ in 0..90 {
+            controller.fps_window.push(56.0);
+        }
+        let mut upgraded = None;
+        for _ in 0..80 {
+            if let GearDecision::Upgrade { target, .. } = controller.evaluate_gear(56.0, 56.0) {
+                upgraded = Some(target);
+                break;
+            }
+        }
+        assert_eq!(upgraded, Some(60.0));
+    }
+
+    #[test]
     fn stale_frame_reset_preserves_native_lock_and_downgrade_backoff() {
         let mut controller = controller_with_policy();
         controller.fps_gears = vec![30.0, 45.0, 60.0];
@@ -1024,6 +1093,25 @@ pub(crate) mod tests {
         assert_eq!(controller.fps_window.count(), 1);
         assert_eq!(controller.jank_streak, 0);
         assert_eq!(controller.ema_actual_ms, 0.0);
+    }
+
+    #[test]
+    fn warmup_has_short_startup_grace_before_open_loop_warning() {
+        let mut controller = controller_with_policy();
+        assert!(controller.uses_load_control());
+        assert!(!controller.frame_feedback_silent());
+        controller.update_core_utils(&[0.2]);
+        controller.update_load_control();
+        assert!(!controller.load_only_warned);
+
+        controller.warmup_remaining = 0;
+        controller.last_frame_at = Some(Instant::now() - FRAME_FEEDBACK_STALE);
+        assert!(controller.frame_feedback_silent());
+        controller.update_load_control();
+        assert!(controller.load_only_warned);
+
+        controller.set_frame_feedback_enabled(false);
+        assert!(controller.frame_feedback_silent());
     }
 
     #[test]
