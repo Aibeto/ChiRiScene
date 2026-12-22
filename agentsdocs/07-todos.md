@@ -23,6 +23,57 @@
   `tid_stat` 占比，并核验字段数和采样频率不减；⑤ `daemon.log` 的 governor 切换/恢复均来自
   `GovernorGuard`，无 performance 残留或重复告警。任一失败按工作日志的字段级回退处理。
 
+### 2026-12-22 新包 `logd_1222-170710` 调度复核（已落地，待真机复核）
+
+> 输入：`devimpbin/logd_1222-170710.tar`（ChiRiScene #7 / 70004-ai，SM8550 / PHB110，2 个 daemon 会话、
+> 20,064 条 status、KLBQM FAS 激活 2 次）。按用户要求忽略全部 `ai_*` 日志；本包 AI 影子层状态见他人文档，
+> 不作为本轮调度证据。证据与回退见 `.dsh/docs/2026-12-22-logd_1222-170710-调度复核.md`。
+
+- [x] **原生档锁/降档退避被帧静默误清（已修）**：`update_frame` 在 500ms 无帧后调用
+  `reset_frame_feedback()`，经 `reset_runtime()` 清掉 `native_gear_lock`、升档冷却与降档退避。两个 KLBQM
+  会话共 25 次 `45→60` 中有 23 次发生在 open-loop 恢复后 15s 内，且多次同秒 `45→60→45`。已将档位记忆
+  拆为 `reset_session_gear_state()`，仅在换游戏/重建会话/档位表变更时归零；帧静默、反馈暂停/恢复与
+  同游戏长间隔 `reset_runtime()` 均保留。回退 = 把档位字段重新放回 `reset_runtime()`。
+- [x] **高刷目标降档零回滞（已修）**：90fps 目标实测 83–85fps，旧 `tfps-10` 在 80fps 边界把目标误降到
+  75fps（75 目标实测约 70–74fps），两个 `90→75→90` 回摆分别只隔 16s / 7s。降档触发现为
+  `avg_fps < tfps - max(10, tfps*0.15)`（90fps 死区 13.5fps），高刷目标不再因 10fps 级正常波动在
+  相邻档间往返；原生档识别与 45fps 回退仍可达。回退 = 恢复固定 `tfps - 10`。
+- [x] **无实质增益的降档加速（已修）**：本包 3 条 `降档加速` 显示 `P 0.90 -> 0.90`（`perf_index`
+  约 0.897、上限 0.90，增益不足 0.005）。现增益 `<= 0.005` 直接进入降档确认，日志 P 值改三位小数；
+  1221 的 `1.00 -> 0.90` 反向降频仍由上一轮上限判断挡住。回退 = 恢复 `boosted > perf_index` 与两位小数。
+- [x] **逐线程 stat 路径误读线程组累计值（已修）**：170710 的 `@S` 刷新帧中，B 站 PID 30653 的 337 个
+  线程全部显示 `u=69–71`，KLBQM PID 5277 的 443 个线程全部显示 `u=100`，与进程总 CPU 用量同形。
+  根因是 `sample_one_tid` 读 `/proc/<tid>/stat`：Linux 对非主线程返回线程组累计 CPU 时间与进程
+  starttime，导致 `@S` util、EEM/亲和放置和 TID 复用身份核验全部失真。现改为
+  `/proc/<tid>/task/<tid>/stat`，并保留栈上 NUL 路径 + 直接 libc `open/read/close`（`OwnedFd` 保证
+  关闭）以去掉每 TID 的 `CString`/`File` 分配；采样频率、线程集与字段不减。回退 = 改回
+  `/proc/<tid>/stat`（会重现全体线程同 util 与线程 starttime 错误）。
+- [x] **逐线程 stat 热路径减分配（已落地，待真机测收益）**：`sample_one_tid` 由 `std::fs::File::open`
+  改为栈上 NUL 路径 + 直接 libc `open/read/close`（`OwnedFd` 保证关闭），去掉每 TID 一次 `CString`
+  堆分配与 `File` 包装；采样频率、线程集、comm/util/core/starttime/processor 字段不变。本包
+  `selfcost-build/2` 的 `tid_stat` 平均约 14.9ms/帧、占 `@S build` 约 62%，`@S build` 均值 22.99ms /
+  p95 37.59ms；真机收益仍以同版本 `selfcost` 与 `@S` 分位验收，禁止降采样/减字段换收益。
+- **卡拉彼丘帧率事实（撤回“未发现掉帧”）**：两会话共 1,598 条 FPS 样本，45 档稳定在 45.5–45.7fps
+  （游戏原生 45 限帧），90 档 p50 为 83.3 / 85.1fps、p10 为 80.2 / 82.0fps，低于 90 目标约 5–7fps；
+  同时存在 90→75 误降档与 45→60→45 同秒回摆。45 档的 `<60` 不能直接等同于 ChiRi 掉帧；90 档未达
+  目标也不能仅凭 CPU 频率归因（CPU 频率与 FPS 负相关、GPU busy 66–68%），需逐帧/GPU 证据后再动参数。
+- [ ] **KLBQM 90 档 83–85fps 归因**：同设备同步采集逐帧间隔、游戏内帧率显示、GPU busy/频率、CPU
+  频率/温度与 `batt_power_w`，先区分 GPU/引擎上限、FPS 探针漏帧与 ChiRi 供给不足。现有数据 CPU
+  频率与 FPS 负相关、GPU busy 66–68%、`thermal_cap` 恒 100，不能据此改 `klbqm.yaml` 的
+  `fps_margin`/锁频/档位。
+- [x] **焦点探针 generation 串扰与预热归零（已修）**：`reconcile_fas_focus` 在 warmup/stale 时抢先
+  `set_frame_feedback_enabled(false)`，并让 `WindowRequest.generation` 复用会随反馈切换递增的
+  `FrameSource.generation`；一次 Focused 证据刚拿到就被下一次反馈切换作废，导致同一 PID 反复
+  detach/attach、预热归零和 open-loop 循环。本包 PID5277 共 9 次 uprobe 挂载、7 个间隔 ≤5s、最小 0s。
+  已新增只在新建实例/同包 PID 替换时递增的 `focus_generation` 供窗口探针使用，移除预热期抢先暂停；
+  反馈切换不再使窗口证据失效。回退 = 恢复共享 generation 与抢先暂停（会重现重挂循环）。
+- [ ] **真机验收**：① KLBQM 两个会话内 `45↔60` 30s 回摆应显著下降，90fps 目标稳定在 80–85fps 时不再
+  出现 `90→75→90`，真实 45/90 档切换仍可达；② `降档加速` 不再出现 `new <= old`，`P` 三位小数可读；
+  ③ `@S build` / `selfcost-build/2` 的 p95/max、`tid_stat` wall 与 worker CPU 变化，同时核对采样频率、
+  候选集与字段数不减；④ 不再出现同一 PID 秒级反复 `已挂载 uprobe` / open-loop 预热归零；⑤ 不删除
+  KLBQM 的 60/75 候选档，待用户提供游戏内可选档位清单后再决定参数；⑥ `@S` 中同一多线程进程的线程
+  `u` 不再全部相同，B 站/KLBQM 的 EEM `place` 与 `overload_hold` 次数下降，且采样频率/字段不减。
+
 ### 2026-12-10 四包调度复核（已落地，待真机复核）
 
 > 输入：`logd_1127-031151` / `logd_1129-001701` / `logd_1202-203758` / `logd_1210-164835`。四包均为
@@ -291,7 +342,7 @@
 - [ ] **EEM cpuset 可行域真机复核**：验证 `eem_allowed_cache` 的 1s TTL 与 `dst_mask = a.mask ∩ allowed` 在 cpuset 变化时的实际效果；观察换包前后 `aff_action` 的 `clipped`，以及 `result=skip reason=dst_empty`、同一 tid 重试间隔（`FAIL_BACKOFF_BASE` 4s→30s）。确认无无效亲和写、缓存滞后可接受且空集不逐拍重试；旧 1107 比例不作为新版本验收线。
 - [ ] **腾讯视频下轮取证（判定线）**：本仓只命中 1030 包的 81.1s **详情页**（触摸 28.1%、无 fps），因此本轮只加 `activity-first` + 三条拉回规则，**未验证播放页**。下轮判据 = 连续 ≥10min、`mode=playback`、touch <1%、big util 不贴顶、`gpu_busy` 10–40%、fps 无长尾；同时确认详情页/启动页落在 `default`。不满足就撤 `special_tuned.yaml` 的 qqlive 条目（回退 = 删一行 + 三条 app_modes）。
 - [ ] **接管种子 `perf_init`（未做，P1 流畅度）**：换模式时 `apply_mode_takeover → reload_config/init_policies` 把 `current_perf` 重置为 `perf_init`（default 0.35）并立即写频 ⇒ 切换瞬间上限从 0.35 重新爬坡（旧记录曾报 1107 切换自身 0.9J/次、开应用爬坡 15.3J/次，但本轮未找到原始量测报告，待同机复测确认）。建议种子改为「读 `scaling_max_freq` 或当前 `scaling_cur_freq` ÷ 本簇 hw_max，夹在 `[perf_floor, perf_ceil]`」，无读数才回落 `perf_init`。**注意这是既有契约的取舍点**：`03-chiri.md` 的「热切换配置重放 perf_init」条明确写着「重置并立即写频，避免接管间隙 current_perf 掉到 0 后从地板缓慢爬升」——那条解决的是「掉到 0」，本条要解决的是「从运行值掉到 0.35」。两者不冲突，但**不要直接删掉重放**；改动需与 reduce 档省电口径一起评估（reduce 的 perf_init 0.20 本身就是省电取向）。
-- [ ] **@S 全量快照主线程长尾（修复已落地，待设备验收）**：九包 daemon 的 build >50ms 告警 54,706 条、>100ms 4,546 条、最大 7.8008s（1116-003204；每包14–16,219条，仅为阈值日志计数）。devimpbin/1116-003204 的 @S build 2.5350s/4.0228s/7.8008s/3.4191s 是旧包诊断长尾，早于当前快照并行采样与分片优化，不能代表修后设备表现。main tick 仅在决策签名变化或 2s 心跳时落行（src/logger.rs:843,1649-1716），与 build 时间重叠或相邻行间隔都不能作为 scheduler tick 周期或卡顿因果证据。源码确认 build_aff_snapshot 在线程内同步执行（src/chiri/mod.rs:3132-3178），D1 仅异步 render/write（DIAG_WORKER_ENABLED=false，src/chiri/mod.rs:1170）；每16个候选 yield 一次也是该同步路径上的额外调度点（src/chiri/diag_slice.rs）。已改为每256个候选 yield；513候选的让出次数由32降为2，候选、线程/帧语义、1s刷新频率及日志字段均不删减。另将 /proc/<tid>/stat 读取改为复用4线程池、每批16个TID并行采样，按输入顺序串行应用差分；刷新补采也使用同一批次读取，逐TID读取一次，保留所有候选和anchor。selfcost 的 tid_stat 现以批次统计非重叠wall/caller CPU，worker CPU另列，schema升级至 selfcost-build/2。离线实现与回归不等于真机收益。selfcost Residual 含循环外、锁、差分及让出等未拆分成本，不能单独归因；设备验收需确认候选/字段数与采样频率不变；直接测 scheduler 事件入队到处理的墙钟延迟，并与 @S build wall/caller CPU/worker CPU 对齐，不能用 main tick 行间隔代替。待目标设备单版本高负载与低负载日志验收：完整快照样本/字段数不减，@S build 成本与 scheduler 事件入队到处理延迟分别报告 p95/max；记录 worker_cpu、daemon CPU 和 batt_power_w，确认低负载下没有新增的持续采样开销或功耗上扬，并核对高负载收益。不得用降采样或20ms截断换取表面改善，不做并行/交错A/B。
+- [ ] **@S 全量快照主线程长尾（修复已落地，待设备验收）**：九包 daemon 的 build >50ms 告警 54,706 条、>100ms 4,546 条、最大 7.8008s（1116-003204；每包14–16,219条，仅为阈值日志计数）。devimpbin/1116-003204 的 @S build 2.5350s/4.0228s/7.8008s/3.4191s 是旧包诊断长尾，早于当前快照并行采样与分片优化，不能代表修后设备表现。main tick 仅在决策签名变化或 2s 心跳时落行（src/logger.rs:843,1649-1716），与 build 时间重叠或相邻行间隔都不能作为 scheduler tick 周期或卡顿因果证据。源码确认 build_aff_snapshot 在线程内同步执行（src/chiri/mod.rs:3132-3178），D1 仅异步 render/write（DIAG_WORKER_ENABLED=false，src/chiri/mod.rs:1170）；每16个候选 yield 一次也是该同步路径上的额外调度点（src/chiri/diag_slice.rs）。已改为每256个候选 yield；513候选的让出次数由32降为2，候选、线程/帧语义、1s刷新频率及日志字段均不删减。另将 /proc/<tid>/task/<tid>/stat 读取改为复用4线程池、每批16个TID并行采样，按输入顺序串行应用差分；刷新补采也使用同一批次读取，逐TID读取一次，保留所有候选和anchor。selfcost 的 tid_stat 现以批次统计非重叠wall/caller CPU，worker CPU另列，schema升级至 selfcost-build/2。离线实现与回归不等于真机收益。selfcost Residual 含循环外、锁、差分及让出等未拆分成本，不能单独归因；设备验收需确认候选/字段数与采样频率不变；直接测 scheduler 事件入队到处理的墙钟延迟，并与 @S build wall/caller CPU/worker CPU 对齐，不能用 main tick 行间隔代替。待目标设备单版本高负载与低负载日志验收：完整快照样本/字段数不减，@S build 成本与 scheduler 事件入队到处理延迟分别报告 p95/max；记录 worker_cpu、daemon CPU 和 batt_power_w，确认低负载下没有新增的持续采样开销或功耗上扬，并核对高负载收益。不得用降采样或20ms截断换取表面改善，不做并行/交错A/B。
 - [ ] **@S 冷进程名称延迟解析设备验收**：SM8150 旧包同一 68s 窗口 `snapshot_procs` wall 863.5ms，其中名称读取与源码路径共同指向冷 `/proc/<pid>/cmdline`/`comm` 是长尾候选；该包不是修复后版本且无 UI 帧时间轴。目标设备记录 `@S` build p95/max 与 scheduler 事件入队→处理延迟，并核对完整 TGID 行数/util 基线、名称语义/字段及采样频率不变；主机回归只证明全量快照和选中 PID 解析，不证明真机延迟或交互改善。
 - [ ] **王者国际服微掉帧：对齐 FAS 帧反馈与逐帧证据**：1107 曾有 sgame 帧源静默（FAS 58 次、FPS Monitor 123 次）；30216 的 `devimpbin/1121-001327/x_devimp_1120-032533/main_com.levelinfinite.sgameGlobal_1120-013050.log:6-45` 为 `mode=default`，相邻 `devimpbin/1121-001327/x_1120-032533/daemon.log:2370` 记 PID 10159 在 01:30:49 `default -> fas`，main 从 01:30:50 起，模式/PID 对齐未证。九包中 30216 的 `status.csv` 有 FPS 每秒样本：1112-020657 n=13,321（p10/p50 121.38/123.25）、1113-165328 n=5,050（67.91/123.08）、1117-215156 n=14,872（119.16/123.60）、1119-230718 n=7,111（121.06/124.26）；这些是约 1s 聚合样本，不是逐帧间隔，不能据低分位判定微掉帧。1119 SM8550 会话 daemon.log:2083-2119 有 native 120→60、约3秒后60→120并同秒再 native降档；原因与 native直降没有upgrade cooldown、低perf升档确认后可回摆相符。src/scheduler/fas/gear_state.rs 已让 native 与普通降档共用同档指数退避，首次冷却按配置90帧×2并按目标FPS缩放，重复同档降档递增；显著超帧快速升档仍不受冷却阻挡。controller 回归覆盖首次/重复native降档、冷却期低perf hold、真实超帧快速升档及冷却后再升档。该修复针对源码可证的回摆机制，不等于证明用户感知微卡顿全部由它造成；设备验收需确认档位不再约3秒反复翻转、真实高刷输出可快速升档且逐帧长尾改善，并与CPU/GPU负载、thermal及batt_power_w对齐；未有上述证据前不得宣称主观体验/功耗已验证。40000 小米包 devimpbin/1116-003204 的国服 sgame 有 36,926 个 FAS snap 但 FPS 全空；daemon 日志计数有帧源静默 160、反馈静默 498、恢复 25、uprobe 挂载 236、PID 切换失败 6、持续开环 21（包级文本计数，不等于掉帧数）。国际服唯一性能不足候选在 devimpbin/1119-230718/activity-fit.txt:333（n=6,092、big over=2.5、util=.63、f/max=.81、P_avg=4.20W），未与掉帧时间关联，不足以增加频率下限/最高频锁或新特调。单会话默认档固定输入回放 25,355 tick（screen_on 全未知）：rate=4/jump=0.55 模拟 up_wait 5,194（记录 5,345）；仅 rate 改 3 后 up_wait 3,851（20.5%→15.2%）、up +9.6%，该会话理想频率 sink P95/P99 不变。五批 rate3 合计 up_wait 占比 27.17%→21.02%，一批 P95 +57.6MHz。输入 util 固定、无频率反馈/FPS/功耗，不代表实机效果；SM8550 default 已改 rate=3，待同版本同场景核验逐帧间隔与 `batt_power_w`；jump 0.45/0.35 未见目标会话收益，维持 0.55。开环仍执行负载调频（`load_only = !locked && self.uses_load_control()`），不能称为频率冻结。下轮按 PID/generation/时间戳对齐 raw_foreground_package、snapshot package/PID/generation/starttime、窗口可见性、FAS enabled/ready、cooldown/halted、fallback 激活结果、probe attach/首帧及真实帧间隔，再核对 CPU/GPU 负载和档位；先判定静默属于无帧、进程/Surface 映射或探针事件路径，这部分帧源/身份问题独立于本次已修复的 native 档位回摆；仅在确认探针或状态链路有缺陷后再修闭环，不删身份 guard、不改阈值/gear，也不凭现有包改 `perf_lock`。
 - [ ] **普通交互卡顿与 QQ Activity 模式抖动：同机对齐取证**：40000 / SM8550 会话 devimpbin/1116-003204/x_1114-010906/daemon.log:353-518 在约 222s 内记录 17 次 QQ default/boost 来回，切换伴随 CLG 按 perf_init 重建（default P=0.35、boost P=0.60；如 :359-376）。当前 module/rules.yaml:23-27 给 QQ 两个 Activity 配了 boost，但设备二进制实际嵌入规则、采样时点与前台 Activity 尚未对齐。app_detect.rs:1043-1117 的模式由当轮采到的 Activity 判定；logger.rs:855-857,931-946,1055-1075 的 Activity 列只是最近一次采样值，ModeChange 事件不携带触发 Activity，不能用事件行显示值证明规则误判。九包普通场景没有逐帧长尾或 UI 动作时间轴，故不能认定这 17 次切换造成卡顿，也不盲加 Activity 滞回或改升频参数。下一次单版本同机记录：二进制/内嵌规则版本、前台包/PID/starttime/generation、模式判定所用 Activity 及采样时间、ModeChange 入队到处理时间、CLG worker stop 发出/各 worker join 完成/新 worker 初始化/实际频率变化的时间，以及切换/启动/返回/滚动动画时间、FrameTimeline 或逐帧间隔、CPU/GPU/PSI/thermal。CLG worker stop 路径现已先置 stop 并向各有界通道非阻塞发送空唤醒包；worker 收包后在处理负载前检查 stop，再退出并 restore，scheduler 仍同步 join。主机回归覆盖阻塞接收被唤醒、接收返回后检查 stop、队列满时由已有消息唤醒，以及 stop 先于接收调用的竞态；未构造真实 sysfs Worker，不代表设备上的退出/restore耗时。下次同机记录 stop 发出、各 worker join 完成（含 restore）及新 worker 初始化/实际频率变化的时间，量出完整墙钟；不能把旧的 recv_timeout 上限当作实际卡顿时长，也不能把唤醒修复当作设备卡顿已消除。先确定 QQ 模式反复切换是合法页面变化、样本时序错位还是配置版本不一致，再判断是否存在无效重建或可证的切换阻塞。采集不新增生产高频采样，不做 A/B。
