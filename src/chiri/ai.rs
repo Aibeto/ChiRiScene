@@ -104,13 +104,35 @@ struct AiConfigFile {
     ai: AiConfig,
 }
 
-/// 运行配置（module/config/normal/ai.yaml）：影子观察默认开，控制总闸默认关。
+/// 控制目标白名单：总闸打开后，只有启用的消费者类别会接收 AI 偏置；缺省全关（fail-closed）。
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+pub struct AiControlTargets {
+    /// CLG-EEM：仅在 CLG governor active 时接收 CLG 偏置（EEM 同步接收滞回偏置）
+    #[serde(default)]
+    pub clg_eem: bool,
+    /// Tuned 特调 governor
+    #[serde(default)]
+    pub tuned: bool,
+    /// FAS 帧感知调度
+    #[serde(default)]
+    pub fas: bool,
+}
+
+impl AiControlTargets {
+    pub fn any(&self) -> bool {
+        self.clg_eem || self.tuned || self.fas
+    }
+}
+
+/// 运行配置（module/config/normal/ai.yaml）：影子观察默认开，控制总闸与目标缺省关闭。
 #[derive(Debug, Clone, Deserialize)]
 pub struct AiConfig {
     #[serde(default = "crate::utils::default_true")]
     pub shadow_enabled: bool,
     #[serde(default)]
     pub control_enabled: bool,
+    #[serde(default)]
+    pub control_targets: AiControlTargets,
     #[serde(default)]
     pub limits: AiLimits,
 }
@@ -120,6 +142,7 @@ impl Default for AiConfig {
         Self {
             shadow_enabled: true,
             control_enabled: false,
+            control_targets: AiControlTargets::default(),
             limits: AiLimits::default(),
         }
     }
@@ -1101,11 +1124,14 @@ impl AiRuntime {
         match Self::from_sources(ai_yaml, model_yaml) {
             Ok(rt) => {
                 log::info!(
-                    "[ai] model={} schema={} shadow={} control={} shadow_interval_ms={} control_interval_ms={}",
+                    "[ai] model={} schema={} shadow={} control={} control_targets=clg_eem:{} tuned:{} fas:{} shadow_interval_ms={} control_interval_ms={}",
                     rt.model_id(),
                     SCHEMA_VERSION,
                     rt.cfg.shadow_enabled,
-                    rt.cfg.control_enabled,
+                    rt.control_enabled(),
+                    rt.cfg.control_targets.clg_eem,
+                    rt.cfg.control_targets.tuned,
+                    rt.cfg.control_targets.fas,
                     AI_SHADOW_INTERVAL.as_millis(),
                     AI_CONTROL_INTERVAL.as_millis()
                 );
@@ -1123,6 +1149,7 @@ impl AiRuntime {
             cfg: AiConfig {
                 shadow_enabled: false,
                 control_enabled: false,
+                control_targets: AiControlTargets::default(),
                 limits: AiLimits::default(),
             },
             model: None,
@@ -1181,20 +1208,40 @@ impl AiRuntime {
         self.control_gate_open(halted, screen_on) && mode_allows_ai_control(mode)
     }
 
+    /// 当前快照是否有已启用且实际 active 的控制目标；CLG-EEM 目标以 CLG active 为入口，
+    /// 避免同一 AI 在 Tuned/FAS 会话中误下发 EEM 偏置。
+    pub(crate) fn control_targets_active(&self, input: &AiInputSnapshot) -> bool {
+        (self.cfg.control_targets.clg_eem && input.clg_active)
+            || (self.cfg.control_targets.tuned && input.tuned_active)
+            || (self.cfg.control_targets.fas && input.fas.is_some())
+    }
+
+    /// 门控 + active 目标共同命中时才允许控制并写 `ctl=true`；日志中的 `ctl` 因此表示
+    /// 本拍确实有已启用目标可接收建议，而不是仅总闸打开。
+    pub(crate) fn control_gate_open_for_input(
+        &self,
+        halted: bool,
+        screen_on: bool,
+        input: &AiInputSnapshot,
+    ) -> bool {
+        self.control_gate_open_for_mode(halted, screen_on, &input.mode)
+            && self.control_targets_active(input)
+    }
+
     pub(crate) fn control_enabled(&self) -> bool {
-        self.cfg.control_enabled
+        self.cfg.control_enabled && self.cfg.control_targets.any()
     }
 
     /// AI 是否处于可运行状态（模型加载成功且影子或控制至少一项开启）。
     pub fn active(&self) -> bool {
-        self.model.is_some() && (self.cfg.shadow_enabled || self.cfg.control_enabled)
+        self.model.is_some() && (self.cfg.shadow_enabled || self.control_enabled())
     }
 
     /// 决策节拍：控制能力开启时亮屏 500ms；仅影子观察时亮屏 1s（避免无谓翻倍唤醒）；息屏 5s。
     pub fn decision_interval(&self, screen_on: bool) -> Duration {
         if !screen_on {
             AI_SCREEN_OFF_INTERVAL
-        } else if self.cfg.control_enabled {
+        } else if self.control_enabled() {
             AI_CONTROL_INTERVAL
         } else {
             AI_SHADOW_INTERVAL
@@ -1231,12 +1278,12 @@ impl AiRuntime {
         halted: bool,
         screen_on: bool,
     ) -> Option<AiObservation> {
-        let control_gate_open = self.control_gate_open_for_mode(halted, screen_on, &input.mode);
+        input.sanitize();
+        let control_gate_open = self.control_gate_open_for_input(halted, screen_on, &input);
         let should_log = self.cfg.shadow_enabled || control_gate_open;
         if !should_log || self.model.is_none() {
             return None;
         }
-        input.sanitize();
         let basis = FeatureBasis::from_input(&input);
         let history = self.history.for_input(&input);
         let features = extract_features_with_history(&input, &history, &basis);
@@ -1356,26 +1403,29 @@ fn r5(v: f32) -> f32 {
 /// 每个消费者自己再做范围钳制；任何一步失败都不 panic。返回是否有消费者接管本次建议。
 fn apply_proposal(
     proposal: &AiProposal,
+    targets: AiControlTargets,
     cpu_governor: &CpuLoadGovernor,
     ak_governor: &mut TunedGovernor,
     fas_mgr: &mut FasManager,
     affinity_mgr: &mut AffinityManager,
 ) -> bool {
     let mut applied = false;
-    if cpu_governor.is_active() {
+    if targets.clg_eem && cpu_governor.is_active() {
         cpu_governor.set_ai_bias(proposal.clg_bias());
+        if affinity_mgr.is_active() && affinity_mgr.eem_active() {
+            affinity_mgr.set_ai_eem_hysteresis_delta(proposal.eem_hysteresis_delta);
+        }
         applied = true;
+    } else if affinity_mgr.is_active() && affinity_mgr.eem_active() {
+        // CLG-EEM 未接管或未启用时不得保留 EEM 旧偏置；Tuned/FAS 目标不触碰 EEM。
+        affinity_mgr.clear_ai_eem_hysteresis_delta();
     }
-    if ak_governor.is_active() {
+    if targets.tuned && ak_governor.is_active() {
         ak_governor.set_ai_bias(proposal.tuned_bias());
         applied = true;
     }
-    if fas_mgr.is_active() {
+    if targets.fas && fas_mgr.is_active() {
         fas_mgr.set_ai_bias(proposal.fas_bias());
-        applied = true;
-    }
-    if affinity_mgr.is_active() && affinity_mgr.eem_active() {
-        affinity_mgr.set_ai_eem_hysteresis_delta(proposal.eem_hysteresis_delta);
         applied = true;
     }
     applied
@@ -1397,7 +1447,14 @@ pub fn apply_proposal_if_enabled(
     if !runtime.control_gate_open_for_mode(halted, screen_on, mode) || runtime.model.is_none() {
         return false;
     }
-    apply_proposal(proposal, cpu_governor, ak_governor, fas_mgr, affinity_mgr)
+    apply_proposal(
+        proposal,
+        runtime.cfg.control_targets,
+        cpu_governor,
+        ak_governor,
+        fas_mgr,
+        affinity_mgr,
+    )
 }
 
 // [tests]
@@ -1410,6 +1467,14 @@ mod tests {
         let ai_yaml = crate::common::embedded_config_file("normal/ai.yaml").unwrap();
         let model_yaml = crate::common::embedded_config_file("normal/ai_model.yaml").unwrap();
         AiRuntime::from_sources(ai_yaml, model_yaml).expect("embedded ai config/model should parse")
+    }
+
+    fn disabled_runtime() -> AiRuntime {
+        let ai_yaml = crate::common::embedded_config_file("normal/ai.yaml")
+            .unwrap()
+            .replace("control_enabled: true", "control_enabled: false");
+        let model_yaml = crate::common::embedded_config_file("normal/ai_model.yaml").unwrap();
+        AiRuntime::from_sources(&ai_yaml, model_yaml).expect("disabled runtime")
     }
 
     fn base_input() -> AiInputSnapshot {
@@ -1463,19 +1528,38 @@ mod tests {
     }
 
     #[test]
-    fn embedded_config_keeps_control_pipeline_closed() {
+    fn embedded_config_enables_only_clg_eem_pilot() {
         let mut rt = runtime();
         assert!(rt.shadow_enabled());
-        assert!(!rt.control_enabled());
+        assert!(rt.control_enabled());
+        assert!(rt.cfg.control_targets.clg_eem);
+        assert!(!rt.cfg.control_targets.tuned);
+        assert!(!rt.cfg.control_targets.fas);
         assert!(rt.active());
-        assert!(!rt.control_gate_open(false, true));
+        assert!(rt.control_gate_open(false, true));
         assert!(!rt.control_gate_open(false, false));
-        assert_eq!(rt.decision_interval(true), AI_SHADOW_INTERVAL);
+        assert_eq!(rt.decision_interval(true), AI_CONTROL_INTERVAL);
         assert_eq!(rt.decision_interval(false), AI_SCREEN_OFF_INTERVAL);
-        let obs = rt
-            .observe(base_input(), false, true)
-            .expect("shadow observe");
-        assert!(!obs.control_gate_open);
+        let input = base_input();
+        assert!(rt.control_gate_open_for_input(false, true, &input));
+        let obs = rt.observe(input, false, true).expect("CLG-EEM observe");
+        assert!(obs.control_gate_open);
+
+        let mut tuned = base_input();
+        tuned.mode = "playback".to_string();
+        tuned.clg_active = false;
+        tuned.tuned_active = true;
+        assert!(!rt.control_gate_open_for_input(false, true, &tuned));
+
+        let mut fas = base_input();
+        fas.mode = "fas".to_string();
+        fas.clg_active = false;
+        fas.fas = Some(FasAiSnapshot::default());
+        assert!(!rt.control_gate_open_for_input(false, true, &fas));
+
+        let mut protected = base_input();
+        protected.mode = "vector".to_string();
+        assert!(!rt.control_gate_open_for_input(false, true, &protected));
     }
 
     #[test]
@@ -1568,7 +1652,7 @@ model:
         );
         let mut affinity =
             AffinityManager::new(std::sync::Arc::new(crate::utils::SysPathExist::new()));
-        let rt = runtime();
+        let rt = disabled_runtime();
         assert!(!apply_proposal_if_enabled(
             &rt,
             &proposal,
@@ -1802,11 +1886,7 @@ model:
 
     #[test]
     fn control_interval_is_500ms_when_enabled() {
-        let ai_yaml = crate::common::embedded_config_file("normal/ai.yaml")
-            .unwrap()
-            .replace("control_enabled: false", "control_enabled: true");
-        let model_yaml = crate::common::embedded_config_file("normal/ai_model.yaml").unwrap();
-        let rt = AiRuntime::from_sources(&ai_yaml, model_yaml).expect("control-mode config");
+        let rt = runtime();
         assert_eq!(rt.decision_interval(true), AI_CONTROL_INTERVAL);
         assert_eq!(rt.decision_interval(false), AI_SCREEN_OFF_INTERVAL);
         assert!(rt.control_gate_open(false, true));
@@ -1815,14 +1895,18 @@ model:
         assert!(rt.control_gate_open_for_mode(false, true, "fas"));
         assert!(!rt.control_gate_open_for_mode(false, true, "vector"));
         assert!(!rt.control_gate_open_for_mode(false, true, "scenemode"));
+
+        let disabled = disabled_runtime();
+        assert_eq!(disabled.decision_interval(true), AI_SHADOW_INTERVAL);
+        assert!(!disabled.control_gate_open(false, true));
+        assert!(!disabled.control_gate_open_for_mode(false, true, "default"));
     }
 
     #[test]
     fn control_mode_observes_even_when_shadow_is_disabled() {
         let ai_yaml = crate::common::embedded_config_file("normal/ai.yaml")
             .unwrap()
-            .replace("shadow_enabled: true", "shadow_enabled: false")
-            .replace("control_enabled: false", "control_enabled: true");
+            .replace("shadow_enabled: true", "shadow_enabled: false");
         let model_yaml = crate::common::embedded_config_file("normal/ai_model.yaml").unwrap();
         let mut rt = AiRuntime::from_sources(&ai_yaml, model_yaml).expect("control-mode config");
         let obs = rt
@@ -1834,6 +1918,14 @@ model:
         assert!(
             rt.observe(protected, false, true).is_none(),
             "vector/frozen/lab modes must not enter AI control"
+        );
+        let mut tuned = base_input();
+        tuned.mode = "playback".to_string();
+        tuned.clg_active = false;
+        tuned.tuned_active = true;
+        assert!(
+            rt.observe(tuned, false, true).is_none(),
+            "inactive CLG-EEM target must not enter control"
         );
     }
 }

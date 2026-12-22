@@ -1,12 +1,18 @@
 # ai.yaml: [ai]
-# ChiRi 慢速 AI 调度辅助层。默认只做影子观察：复用 scheduler_ipc 的遥测/负载/热/FAS 缓存做特征提取与推理，
-# 把输入/输出写到 devimp/ai_<MMDD-HHmmss>.log；不新增采样线程、不触碰任何 sysfs 调度节点。
+# ChiRi 慢速 AI 调度辅助层。复用 scheduler_ipc 的遥测/负载/热/FAS 缓存做特征提取与推理，
+# 把输入/输出写到 devimp/ai_<MMDD-HHmmss>.log；不新增采样线程、不直接写 sysfs 调度节点。
 # 节拍：控制总闸打开时亮屏 500ms（满足 ≤500ms 时延要求）；仅影子观察时亮屏 1s 省电；息屏 5s。
-# control_enabled 是控制管线总闸：false 时即使模型给出建议，也绝不会进入 CLG / Tuned / FAS / EEM 亲和。
-# 需要先看一段时间影子日志、确认行为后再在源码里改为 true 并重新构建。
+# control_enabled 是控制管线总闸；control_targets 控制哪些消费者可接收偏置（默认全关，fail-closed）。
+# 2026-12-22 用户授权 CLG-EEM 受限控制观察：只启用 clg_eem，CLG active 时才同时给 CLG 与 EEM 下发偏置；
+# Tuned/FAS 保持 false，不接收 AI 偏置。改动配置后必须重新构建，不走 meta.yaml 热重载。
 ai:
   shadow_enabled: true
-  control_enabled: false
+  control_enabled: true
+  control_targets:
+    # CLG-EEM：要求 CLG governor active；EEM 未接管时只下发 CLG，EEM 偏置清零。
+    clg_eem: true
+    tuned: false
+    fas: false
   # 建议值安全边界（模型输出先经 tanh 到 [-1,1]，再乘以下上限；代码内另有更紧的硬上限兜底）
   limits:
     clg_up_threshold_delta: 0.08

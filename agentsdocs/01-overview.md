@@ -1,6 +1,6 @@
 ## [overview] 项目概述
 
-**ChiRi** 是 Android CPU 智能调度控制系统（Magisk/KernelSU 模块），核心是 Rust 守护进程（二进制 `chiri`）：eBPF 内核探针采集 CPU 调度事件与渲染帧数据，结合 FAS 帧感知调度和 CLG 负载调速器动态调频。另设慢速 AI 调度辅助层（`src/chiri/ai.rs`）：复用现有遥测/负载/FAS 缓存做受限偏置建议与影子日志，不新增采样线程；控制链路已接线但当前 `control_enabled: false`，不实际接管。
+**ChiRi** 是 Android CPU 智能调度控制系统（Magisk/KernelSU 模块），核心是 Rust 守护进程（二进制 `chiri`）：eBPF 内核探针采集 CPU 调度事件与渲染帧数据，结合 FAS 帧感知调度和 CLG 负载调速器动态调频。另设慢速 AI 调度辅助层（`src/chiri/ai.rs`）：复用现有遥测/负载/FAS 缓存做受限偏置建议与观测日志，不新增采样线程；当前测试版 `shadow_enabled: true`、`control_enabled: true`、`control_targets` 仅开启 `clg_eem`（Tuned/FAS 关闭），进行 CLG-EEM 受限控制观察。当前模型只是 45→8→7 的人工先验浅层 MLP 偏置器，不是训练得到的真正 AI 模型。
 
 本仓库为 ChiRi（自 imacte/yumi fork，README "Based on imacte/yumi"），调度代码在 `src/chiri/`。`src/scheduler/` 只剩 FAS 引擎（ChiRi 的 fas 模式在用）与 policy 探测工具，Yumi 调度兜底已删除（2026-09-22）：非 ChiRi SoC 不接管 CPU，只跑监控/WebUI/日志。新功能、调优只落 `src/chiri/` 和处理器配置 `module/config/{soc}/`。
 

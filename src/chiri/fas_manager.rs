@@ -743,11 +743,15 @@ mod tests {
     fn ai_control_wiring_applies_only_when_gate_enabled() {
         let model_yaml = crate::common::embedded_config_file("normal/ai_model.yaml").unwrap();
         let base_yaml = crate::common::embedded_config_file("normal/ai.yaml").unwrap();
-        let enabled_yaml = base_yaml.replace("control_enabled: false", "control_enabled: true");
-        let disabled_rt = crate::chiri::ai::AiRuntime::from_sources(base_yaml, model_yaml)
+        let disabled_yaml = base_yaml.replace("control_enabled: true", "control_enabled: false");
+        let enabled_fas_yaml = base_yaml.replace("    fas: false", "    fas: true");
+        let disabled_rt = crate::chiri::ai::AiRuntime::from_sources(&disabled_yaml, model_yaml)
             .expect("disabled runtime");
-        let enabled_rt = crate::chiri::ai::AiRuntime::from_sources(&enabled_yaml, model_yaml)
-            .expect("enabled runtime");
+        let clg_eem_only_rt = crate::chiri::ai::AiRuntime::from_sources(base_yaml, model_yaml)
+            .expect("CLG-EEM pilot runtime");
+        let enabled_fas_rt =
+            crate::chiri::ai::AiRuntime::from_sources(&enabled_fas_yaml, model_yaml)
+                .expect("FAS-enabled runtime");
         let proposal = crate::chiri::ai::AiProposal {
             fas_perf_floor_delta: 0.05,
             fas_temp_threshold_delta_c: 2.0,
@@ -787,8 +791,23 @@ mod tests {
         assert!((unchanged.perf_floor - before.perf_floor).abs() < 1e-6);
         assert!((unchanged.temp_threshold_c - 45.0).abs() < 1e-6);
 
+        assert!(!crate::chiri::ai::apply_proposal_if_enabled(
+            &clg_eem_only_rt,
+            &proposal,
+            false,
+            true,
+            "fas",
+            &cpu,
+            &mut tuned,
+            &mut manager,
+            &mut affinity,
+        ));
+        let unchanged_fas = manager.ai_snapshot().unwrap();
+        assert!((unchanged_fas.perf_floor - before.perf_floor).abs() < 1e-6);
+        assert!((unchanged_fas.temp_threshold_c - 45.0).abs() < 1e-6);
+
         assert!(crate::chiri::ai::apply_proposal_if_enabled(
-            &enabled_rt,
+            &enabled_fas_rt,
             &proposal,
             false,
             true,

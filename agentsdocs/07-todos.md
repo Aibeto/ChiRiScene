@@ -29,30 +29,6 @@
 > 20,064 条 status、KLBQM FAS 激活 2 次）。按用户要求忽略全部 `ai_*` 日志；本包 AI 影子层状态见他人文档，
 > 不作为本轮调度证据。证据与回退见 `.dsh/docs/2026-12-22-logd_1222-170710-调度复核.md`。
 
-- [x] **原生档锁/降档退避被帧静默误清（已修）**：`update_frame` 在 500ms 无帧后调用
-  `reset_frame_feedback()`，经 `reset_runtime()` 清掉 `native_gear_lock`、升档冷却与降档退避。两个 KLBQM
-  会话共 25 次 `45→60` 中有 23 次发生在 open-loop 恢复后 15s 内，且多次同秒 `45→60→45`。已将档位记忆
-  拆为 `reset_session_gear_state()`，仅在换游戏/重建会话/档位表变更时归零；帧静默、反馈暂停/恢复与
-  同游戏长间隔 `reset_runtime()` 均保留。回退 = 把档位字段重新放回 `reset_runtime()`。
-- [x] **高刷目标降档零回滞（已修）**：90fps 目标实测 83–85fps，旧 `tfps-10` 在 80fps 边界把目标误降到
-  75fps（75 目标实测约 70–74fps），两个 `90→75→90` 回摆分别只隔 16s / 7s。降档触发现为
-  `avg_fps < tfps - max(10, tfps*0.15)`（90fps 死区 13.5fps），高刷目标不再因 10fps 级正常波动在
-  相邻档间往返；原生档识别与 45fps 回退仍可达。回退 = 恢复固定 `tfps - 10`。
-- [x] **无实质增益的降档加速（已修）**：本包 3 条 `降档加速` 显示 `P 0.90 -> 0.90`（`perf_index`
-  约 0.897、上限 0.90，增益不足 0.005）。现增益 `<= 0.005` 直接进入降档确认，日志 P 值改三位小数；
-  1221 的 `1.00 -> 0.90` 反向降频仍由上一轮上限判断挡住。回退 = 恢复 `boosted > perf_index` 与两位小数。
-- [x] **逐线程 stat 路径误读线程组累计值（已修）**：170710 的 `@S` 刷新帧中，B 站 PID 30653 的 337 个
-  线程全部显示 `u=69–71`，KLBQM PID 5277 的 443 个线程全部显示 `u=100`，与进程总 CPU 用量同形。
-  根因是 `sample_one_tid` 读 `/proc/<tid>/stat`：Linux 对非主线程返回线程组累计 CPU 时间与进程
-  starttime，导致 `@S` util、EEM/亲和放置和 TID 复用身份核验全部失真。现改为
-  `/proc/<tid>/task/<tid>/stat`，并保留栈上 NUL 路径 + 直接 libc `open/read/close`（`OwnedFd` 保证
-  关闭）以去掉每 TID 的 `CString`/`File` 分配；采样频率、线程集与字段不减。回退 = 改回
-  `/proc/<tid>/stat`（会重现全体线程同 util 与线程 starttime 错误）。
-- [x] **逐线程 stat 热路径减分配（已落地，待真机测收益）**：`sample_one_tid` 由 `std::fs::File::open`
-  改为栈上 NUL 路径 + 直接 libc `open/read/close`（`OwnedFd` 保证关闭），去掉每 TID 一次 `CString`
-  堆分配与 `File` 包装；采样频率、线程集、comm/util/core/starttime/processor 字段不变。本包
-  `selfcost-build/2` 的 `tid_stat` 平均约 14.9ms/帧、占 `@S build` 约 62%，`@S build` 均值 22.99ms /
-  p95 37.59ms；真机收益仍以同版本 `selfcost` 与 `@S` 分位验收，禁止降采样/减字段换收益。
 - **卡拉彼丘帧率事实（撤回“未发现掉帧”）**：两会话共 1,598 条 FPS 样本，45 档稳定在 45.5–45.7fps
   （游戏原生 45 限帧），90 档 p50 为 83.3 / 85.1fps、p10 为 80.2 / 82.0fps，低于 90 目标约 5–7fps；
   同时存在 90→75 误降档与 45→60→45 同秒回摆。45 档的 `<60` 不能直接等同于 ChiRi 掉帧；90 档未达
@@ -61,12 +37,6 @@
   频率/温度与 `batt_power_w`，先区分 GPU/引擎上限、FPS 探针漏帧与 ChiRi 供给不足。现有数据 CPU
   频率与 FPS 负相关、GPU busy 66–68%、`thermal_cap` 恒 100，不能据此改 `klbqm.yaml` 的
   `fps_margin`/锁频/档位。
-- [x] **焦点探针 generation 串扰与预热归零（已修）**：`reconcile_fas_focus` 在 warmup/stale 时抢先
-  `set_frame_feedback_enabled(false)`，并让 `WindowRequest.generation` 复用会随反馈切换递增的
-  `FrameSource.generation`；一次 Focused 证据刚拿到就被下一次反馈切换作废，导致同一 PID 反复
-  detach/attach、预热归零和 open-loop 循环。本包 PID5277 共 9 次 uprobe 挂载、7 个间隔 ≤5s、最小 0s。
-  已新增只在新建实例/同包 PID 替换时递增的 `focus_generation` 供窗口探针使用，移除预热期抢先暂停；
-  反馈切换不再使窗口证据失效。回退 = 恢复共享 generation 与抢先暂停（会重现重挂循环）。
 - [ ] **真机验收**：① KLBQM 两个会话内 `45↔60` 30s 回摆应显著下降，90fps 目标稳定在 80–85fps 时不再
   出现 `90→75→90`，真实 45/90 档切换仍可达；② `降档加速` 不再出现 `new <= old`，`P` 三位小数可读；
   ③ `@S build` / `selfcost-build/2` 的 p95/max、`tid_stat` wall 与 worker CPU 变化，同时核对采样频率、
@@ -172,16 +142,14 @@
 - Pixez `MainActivity` 降 reduce，24,485 tick：p95 `1670.4→998.4MHz`，
   平均 `1014.6→776.9MHz`。
 
-### 慢速 AI 调度辅助层（2026-12-21 收口，影子优先）
+### 慢速 AI 调度辅助层（2026-12-21 收口，2026-12-22 CLG-EEM 受限控制观察）
 
-> 实现与契约见 `agentsdocs/03-chiri.md`「慢速 AI 调度辅助层」与 `agentsdocs/02-convention.md` 同名小节；代码收口在 `719a480`、`14bf59b`。默认 `normal/ai.yaml`: `shadow_enabled: true` / `control_enabled: false`；模型 `chiri-ai-v0.2-prior` 是人工先验，schema 2（45→8→7 tanh MLP），尚未训练。控制链路 CLG/Tuned/FAS/EEM 已接线并有单测，但当前运行禁止实际接管。
+> 实现与契约见 `agentsdocs/03-chiri.md`「慢速 AI 调度辅助层」与 `agentsdocs/02-convention.md` 同名小节；代码收口在 `719a480`、`14bf59b`、`59c0e8c`。当前测试版 `normal/ai.yaml`: `shadow_enabled: true` / `control_enabled: true` / `control_targets.clg_eem: true`（`tuned/fas: false`）；模型 `chiri-ai-v0.2-prior` 只是 45→8→7 的人工先验浅层 MLP 偏置器（schema 2），尚未训练，**不是真正意义上的 AI 模型**。2026-12-22 用户已明确授权 CLG-EEM 受限控制观察；Tuned/FAS 控制未授权。
 
-- [x] **离线收口**：模型校验、充放电特征过滤、Package/模式切换历史换代、内部总闸、禁控模式、双层钳制、FAS 两路径 floor 一致、CLG Worker 刷新、日志 JSONL 与 500ms 控制节拍均有单测；当前测试基线 `YUMI_SKIP_EBPF=1 cargo test -p chiri --offline -- --test-threads=1` = **369 passed / 2 failed / 1 ignored**；2 项失败是故意标记的 `module.prop` `versionCode= 70004-ai` 触发 `remote_push` 纯数字断言，属预期、不改该版本号；真机未验。
-- [x] **控制语义加固（2026-12-22，已落地）**：AI 特征输入改读 `cfg.affinity.eem_hysteresis` 配置基线，避免控制开启后读取自身 EEM 偏置形成自反馈；`AffinityManager` 新增 EEM 偏置清零并在 release、实际模式切换（含 FAS 延迟退出/回退）、息屏/禁控模式、控制门关闭时复位到配置基线，EEM 未接管时不下发；补 EEM 基线/释放/清零单测。
-- [ ] **真机影子验收（控制保持关闭）**：2026-12-22 已离线核对 `1222-011534` 的 43,226 条与 `1222-170710`（70004-ai）的 19,831 条 schema 2 JSONL，均解析错误 0、`ctl=false` 全量；后者含真实 `mode=fas` 1,704 条（`klbqm` 2 次激活），但软件温控关闭（`thermal_cap` 恒 100、FAS `tth=0`）且无 DOWN/禁控模式样本。当前分支的控制语义加固尚未真机复验，控制继续关闭；部署后仍需确认启动日志含 `model=chiri-ai-v0.2-prior schema=2 shadow=true control=false`，亮屏约 1s/息屏约 5s、`ctl` 恒 `false`、充电/未知态功率特征归零、切换 App/模式后历史换代、所有消费者实际偏置为 0 且无 AI 引发的 sysfs 写；补齐热保护、FAS、息屏、DOWN 与禁控场景后再进入离线回放与训练。真机验收前不得声称运行时收益或控制效果。
-- [ ] **离线回放与权重训练**：只用同 SoC/版本/`schema=2` 且 `model` 一致的数据，以 `f`（或 `in`+同版历史重建）做离线回放；训练/校准输出权重，保留 7 个输出的边界与符号语义。若特征顺序/归一化变化，先递增 `SCHEMA_VERSION` 并同步 `ai_model.yaml`、03/05 文档；训练产物落地前不得把 `v0.2-prior` 称为「训练模型」。
-- [ ] **启用控制的前置（未授权）**：必须由用户明确要求，先完成离线回放/风险评估并定义可观测触发条件与字段级回退（`control_enabled=false` 重新构建）；不得做同版本并行/交错 A/B，优先离线重放与同版本影子观察，再考虑同场景跨版本观察。启用后验证 500ms 节拍，且仍须拒绝 `vector/frozen/contingency/babel/down/doze/scenemode`、不改 `perf_ceil`。
-- [x] **配置打包审计（已落地）**：`normal/ai.yaml` 与 `normal/ai_model.yaml` 已加入 `build.rs::assert_required_configs()` 必需清单（源码缺失直接编译失败），并加入 `xtask` 的 `BIN_ONLY` 删除列表（模块包不再暴露磁盘副本，运行时只读编译期嵌入内容；解析失败仍 fail-closed）。
+- [ ] **CLG-EEM 受限控制真机观察（2026-12-22 已授权）**：部署 `70006-ai` 后先确认启动日志 `model=chiri-ai-v0.2-prior schema=2 shadow=true control=true control_targets=clg_eem:true tuned:false fas:false`、亮屏 500ms/息屏 5s；核对 `ctl=true` 只出现在 CLG active 的普通模式，`mode=fas`/`akmode`/`playback` 与禁控模式 `ctl=false`，Tuned/FAS 实际偏置保持 0、CLG/EEM 只接收 `ai.yaml` limits 内偏置；观察 `main_`/`aff_`/status 是否出现回退、抖动或异常写；补齐 DOWN/禁控与软件温控开启场景。回退 = 将 `control_enabled` 改回 `false` 重新构建。真机验收前不得声称收益或控制效果。
+- [ ] **离线回放与权重训练（先验 MLP→训练权重）**：只用同 SoC/版本/`schema=2` 且 `model` 一致的数据，以 `f`（或 `in`+同版历史重建）做离线回放；训练/校准输出权重，保留 7 个输出的边界与符号语义。此阶段产物仍是浅层 MLP 偏置器，不等于真正意义的 AI 模型。若特征顺序/归一化变化，先递增 `SCHEMA_VERSION` 并同步 `ai_model.yaml`、03/05 文档；训练产物落地前不得把 `v0.2-prior` 称为「训练模型」。
+- [ ] **真正 AI 模型升级（后续，未开始）**：在监督 MLP 基线与离线回放达标后，再评估需要序列上下文/策略学习或更强表示能力的模型（如时序编码器、轻量 Transformer/TCN、离线策略学习/奖励建模）；必须先证明手机端推理延迟满足 ≤500ms、影子/离线评估可复现且保留现有安全门控与回退，不得直接在线 RL 或无保护接管。
+- [ ] **扩展控制/训练权重前置（未授权）**：扩展到 Tuned/FAS、开启完整输出或使用训练权重前，必须由用户明确要求，先完成离线回放/风险评估并定义可观测触发条件与字段级回退；不得做同版本并行/交错 A/B，优先离线重放与同版本观察。无论何阶段都必须继续拒绝 `vector/frozen/contingency/babel/down/doze/scenemode`、不改 `perf_ceil`。
 
 ### 待办（性能与探针）
 

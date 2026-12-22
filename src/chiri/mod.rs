@@ -3907,7 +3907,7 @@ pub fn start_scheduler_thread(
                             .as_ref()
                             .is_some_and(|o| !o.is_empty()),
                     };
-                    if !ai_runtime.control_gate_open_for_mode(halted, is_screen_on, &ai_mode) {
+                    if !ai_runtime.control_gate_open_for_input(halted, is_screen_on, &ai_input) {
                         affinity_mgr.clear_ai_eem_hysteresis_delta();
                     }
                     if let Some(obs) = ai_runtime.observe(ai_input, halted, is_screen_on)
