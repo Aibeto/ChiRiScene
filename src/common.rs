@@ -2194,3 +2194,30 @@ mod special_tuned_tests {
         assert_eq!(hit.fallback, "playback");
     }
 }
+
+#[cfg(test)]
+mod fas_whitelist_tests {
+    use super::*;
+
+    /// 白名单每个包都必须有可解析的 per-app 配置与至少一个目标档，防止新增应用漏建 yaml 或改坏包名。
+    #[test]
+    fn bundled_whitelist_entries_resolve_valid_app_configs() {
+        for (pkg, name) in fas_whitelist() {
+            let cfg = fas_app_config(name)
+                .unwrap_or_else(|| panic!("FAS 白名单 {pkg} -> {name} 缺少可解析配置"));
+            assert!(!cfg.fps_gears.is_empty(), "{name}.fps_gears 不能为空");
+            let profile = cfg
+                .per_app_profiles
+                .get(pkg)
+                .unwrap_or_else(|| panic!("{name}.yaml 缺少 {pkg} 的 per_app_profiles"));
+            let targets = profile
+                .target_fps
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}.yaml 的 {pkg} 缺少 target_fps"));
+            assert!(
+                !targets.is_empty(),
+                "{name}.yaml 的 {pkg} target_fps 不能为空"
+            );
+        }
+    }
+}

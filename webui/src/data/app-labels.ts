@@ -5,10 +5,13 @@
 
 export const APP_LABELS: Readonly<Record<string, string>> = {
   'com.YoStarJP.Arknights': 'アークナイツ',
+  'com.happyelements.silverpalace': '白银之城',
   'com.hypergryph.arknights': '明日方舟',
   'com.hypergryph.endfield': '明日方舟：终末地',
+  'com.idreamsky.klbqm': '卡拉彼丘',
   'com.levelinfinite.sgameGlobal': 'Honor of Kings',
   'com.salt.music': 'Salt Player',
+  'com.Sunborn.SnqxExilium': '少女前线2：追放',
   'com.taobao.qianniu': '千牛',
   'com.taobao.taobao': '淘宝',
   'com.tencent.lolm': '英雄联盟手游',

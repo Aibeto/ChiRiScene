@@ -62,9 +62,14 @@
   三簇中位 1555/2054/2342MHz 与功耗 7.75W 反而高于高 50% FPS 的 1344/1651/1843MHz、6.71W，低帧
   多集中在场景切换/加载边界。需同设备采逐帧间隔、游戏内帧率显示、GPU 频率/温度与
   `batt_power_w`，先区分 GPU/引擎上限、探针漏帧与 ChiRi 供给后再决定是否改 `klbqm.yaml`。
-- [ ] **`com.Sunborn.SnqxExilium` 场景归属待补证**：SM8750 包中 14m18s 全在 `mode=default`
-  （858 snap、4.90W、CPU 62.3°C、GPU 中位 55%），无 FPS 采集（未进 FAS）。它是 3D 游戏，是否加入
-  FAS/特调及候选档位需先在游戏内确认可选帧率并取得同版本 FPS；当前不猜配置、不改白名单。
+- [ ] **`com.Sunborn.SnqxExilium`（少女前线2：追放）FAS 已接入，待真机验收**：2026-12-23 按用户
+  指示在 `normal/fas.yaml` 新增 `com.Sunborn.SnqxExilium: snqx`，新建 `normal/fas/snqx.yaml`
+  （候选 `fps_gears`/`target_fps` = `[30,60]`、`fps_margin: 3.0`、`perf_init: 0.50`、
+  `migration_cost_ns: 400000`、`core_temp_threshold: 0.0`，不启用 `perf_lock`、不改 `perf_ceil`）。
+  现有 SM8750 套件 `1222-232612` 的 14m18s 全在 `mode=default`（858 snap / 7,979 tick、4.90W、
+  CPU 62.3°C、GPU busy 均值 51.8%），无 FPS 采集；真机仍需在游戏内确认可选帧率，若确认有
+  90/120 档再在 `fps_gears`/`target_fps` 两处同步追加，并核验 `mode=fas`、FPS 列、开环/切档与功耗。
+  回退 = 删除 `fas.yaml` 对应行与 `snqx.yaml`。
 
 ### 2026-12-10 四包调度复核（已落地，待真机复核）
 
