@@ -416,7 +416,7 @@ impl FasController {
     /// 通知 FAS 当前前台游戏变化，按 per-app profile 切换齿轮与 margin
     pub fn set_game(&mut self, _pid: i32, package: &str) {
         self.current_package = package.to_string();
-        self.native_gear_lock = None;
+        self.reset_session_gear_state();
         let profile = self.cfg.per_app_profiles.get(package).cloned();
         if let Some(ref p) = profile {
             if let Some(m) = p.fps_margin {
@@ -469,6 +469,7 @@ impl FasController {
         self.ema_fg_util = 0.0;
         self.core_utils.clear();
         self.target_fps_offset = 0.0;
+        self.reset_session_gear_state();
         // 恢复全局 margin 与齿轮
         self.fps_margin = self.cfg.fps_margin;
         self.fps_gears = self.cfg.fps_gears.clone();
@@ -479,6 +480,19 @@ impl FasController {
     }
     pub fn set_temp_threshold(&mut self, thresh: f64) {
         self.temp_threshold = thresh;
+    }
+
+    /// 跨帧会话保留的档位记忆：原生档锁、降档退避与升档冷却属于游戏会话，
+    /// 不能被 500ms 帧静默或帧反馈开关误清；仅换游戏、换档位表或重建会话时归零。
+    pub(super) fn reset_session_gear_state(&mut self) {
+        self.upgrade_cooldown = 0;
+        self.gear_dampen_frames = 0;
+        self.downgrade_dwell_frames = 0;
+        self.consecutive_downgrade_count = 0;
+        self.last_downgrade_from_fps = 0.0;
+        self.last_downgrade_at = None;
+        self.stable_gear_frames = 0;
+        self.native_gear_lock = None;
     }
 
     pub(super) fn reset_runtime(&mut self) {
@@ -499,14 +513,6 @@ impl FasController {
         self.post_loading_downgrade_guard = 0;
         self.upgrade_confirm_frames = 0;
         self.downgrade_confirm_frames = 0;
-        self.upgrade_cooldown = 0;
-        self.gear_dampen_frames = 0;
-        self.downgrade_dwell_frames = 0;
-        self.consecutive_downgrade_count = 0;
-        self.last_downgrade_from_fps = 0.0;
-        self.last_downgrade_at = None;
-        self.stable_gear_frames = 0;
-        self.native_gear_lock = None;
         self.load_only_warned = false;
         self.downgrade_boost_active = false;
         self.downgrade_boost_remaining = 0;

@@ -23,6 +23,7 @@ impl FasController {
         let mut rules = new_rules.clone();
         rules.normalize();
         let new_rules = &rules;
+        let old_gears = self.fps_gears.clone();
 
         let old_kp = self.cfg.pid.kp;
         let old_ki = self.cfg.pid.ki;
@@ -146,6 +147,9 @@ impl FasController {
                     self.current_target_fps = self.initial_target_gear();
                 }
             }
+        }
+        if self.fps_gears != old_gears {
+            self.reset_session_gear_state();
         }
 
         self.temp_threshold = new_rules.core_temp_threshold;
@@ -476,6 +480,7 @@ impl FasController {
             self.policies.push(policy);
         }
 
+        self.reset_session_gear_state();
         self.current_target_fps = self.initial_target_gear();
         self.reset_runtime();
         self.refresh_cached_values();
