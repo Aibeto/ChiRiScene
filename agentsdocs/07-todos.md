@@ -13,29 +13,8 @@
 > 输入：`devimpbin/logd_1221-021905.tar`（ChiRiScene #7 / 70000，21 个 daemon 周期、183,395
 > status 行、16,517 条 FPS）与 `devimpbin/logd_1222-011534.tar`（#7 / 70002，5 周期、43,788
 > status 行、0 条 FPS），均 SM8550 / PHB110。证据与回退见
-> `.dsh/docs/2026-12-22-devimp-1221-1222调度复核.md`；未读取任何 `ai_*` 日志。
+> `.dsh/docs/2026-12-22-devimp-1221-1222调度复核.md`；其中 1222 包的 5 份 `ai_*` 日志已在下方 AI 小节单独离线核对（见 `.dsh/docs/2026-12-22-logd_1222-011534-分析.md`）。
 
-- [x] **FAS 激活 raw 前门（已修）**：1222 包 KLBQM 14:35:52 AppDetect 已判 `reduce -> fas`，但四个激活入口
-  都要求未过滤的 `raw_foreground == package`，调度器全程未激活，1391s 仍为 `mode=reduce`（6.59W）。
-  已移除四处 raw 前门，保留过滤快照、白名单、owner/starttime 与冷却；raw 只用于窗口焦点核验。
-- [x] **原生档回摆与降档加速反降频（已修）**：1221 包 silverpalace 722 次切档（相邻切档 30s 内
-  `A→B→A` 回摆 478 次），KLBQM 291 次切档（30s 内回摆 239 次）；全包 1771 条 `降档加速`
-  有 873 条是 `P 1.00 -> 0.90`（KLBQM 405 条中 135 条）。已加 `native_gear_lock`：
-  原生档确认后普通升档须长窗 `>= next-10` 且短窗 `>= next-5`，低性能启发式升档禁用，显著超帧仍可
-  快速升档；降档加速只在目标 perf 严格高于当前值时启动。
-- [x] **卡拉彼丘低帧率证据补齐**：1221 四个 KLBQM 会话共 4,594 条 status、3,730 条有效 FPS；
-  各会话 `<60` 秒数为 435/631、166/350、267/538、887/2211，合计 1,755（47.1%），高帧段约
-  85–90 fps、低帧段中位约 45.5 fps、最低 21.6 fps，伴随大量 `45↔60` 切档。1222 KLBQM 1391s
-  停在 `reduce` 且 FPS 全空，24,126 tick 中 `max_util=1.0` 为 284/315/2,032、`hz_hold` 为
-  76/177/89。此前“未发现卡拉彼丘掉帧”的结论已撤回；无法仅凭 status 区分游戏限帧与算力不足。
-- [x] **QQ Activity boost 长驻（已收紧）**：1222 包 QQ `SplashActivity` 占 boost 时长 99%，同 activity
-  放电均值 boost 4.99W / default 3.49W；离线模型把 306 段 / 3172s boost 按 10s TTL 收紧至约 1475s。
-  `activity_boost_ttl_secs` 已由 30 改为 10；这是模型折算，不是整机实测功耗。
-- [x] **FAS governor 单写（已收口）**：删除 `PolicyController.orig_governor`、`policy_mgmt` 的重复
-  governor 读写及两条废弃 i18n；`GovernorGuard` 独占快照/切 performance/恢复，频率 reset 仍先于
-  governor release。补充 `fps_monitor` 静默告警门控：播放态旁路不再误报「FAS 转开环」。
-- [x] **采样热路径减分配（已落地）**：`/proc/<tid>/stat` 改栈路径、512B 读缓冲与内联 `ThreadComm`
-  （超长才堆分配）；`snapshot_procs` 轮换复用 HashMap，避免每秒重建。采样频率、候选/字段数不减。
 - [ ] **真机验收**：① 1222 KLBQM 类会话在 AppDetect `reduce -> fas` 后同秒级由 Scheduler 激活，不再
   长时间滞留 `mode=reduce`；② KLBQM 同场景观察有效 FPS 的 `<60` 占比、最长低帧段与 `45↔60/90`
   切档次数，30/45/60 原生档不再因弱帧率噪声回摆、真实高帧证据仍能升档，`降档加速` 无 `new <= old`；
@@ -332,11 +311,7 @@
 
 > 代码 `src/pgo.rs`（事件驱动、零轮询）；配置 `pgo_sampling`（WebUI「PGO 采样」，描述「启用 PGO 采样」；默认开，保存即热插拔，无需重启）；报告 `.dsh/docs/2026-11-22-PGO采样落地与离线换算.md`（设计）与 `.dsh/docs/2026-11-22-PGO采样数据分析.md`（2026-11-22 真机 9 轮实测）。
 
-- [x] **采样量与数据可读性修正（2026-11-22 已落地，2026-12-10 补齐）**：① `SAMPLE_FREQ` 200→1000 Hz、`SESSION_SECS` 60→120 s、`MAX_FILES` 16→24、`MAX_FILES_BYTES` 24→64 MiB（单轮约 1.1 万样本、每天约 50 万；热函数到 1e4 量级从「数周」缩到「数天」）。② `exe=` 指纹由 `symlink_metadata` 改 `metadata`（跟随链接，取到真实 size+mtime）。③ `pgo-session-start` 的 `pid=` 改打 daemon 自身 pid，新增 `sampler=` 记 simpleperf 子进程（zh/en.ftl 同步）。④ `build.rs` 加 `cargo:rustc-link-arg-bins=-Wl,--build-id=sha1`，本机 release 构建已确认 strip 后 `.note.gnu.build-id` 仍在（`llvm-readelf -n` 可读 Build ID）。2026-12-10 补：`cpu-cycles --no-inherit`、采样开始记录 `fg=`、simpleperf 退出码必成功才登记、`TMPDIR=/data/local/tmp`、归档前封存未登记样本、manifest 与预算清理同步。
-- [x] **`dvextract.py` 解含 PGO 的包崩溃（2026-11-22 已修）**：根因是 `extract_tar_bytes` 只返回 basename，`pgo/manifest.txt` 被拼成 `x_<stem>/manifest.txt` → `FileNotFoundError`；现改为返回相对路径，并对未落地成员跳过记录。顺带 `sniff()` 认 `PERFILE2`（perf.data 原先被 tar 的名字/mode 启发式误判成 bad checksum），`inventory.txt` 追加 `# pgo:` 汇总行。实测 `devimpbin/logd_1122-160240.tar` 通过（237 文件、devimp 批次 2 / logd 批次 2、无告警、9 个 perf.data 共 8,196,153 B）；命令文档 `.cursor/commands/devimp-log-analysis.md` 已同步。
-- [x] **离线换算链（工具已落地，正式样本待同 build-id）**：新增 `scripts/devimp/dvpgo.py`。它按 snapshot 的 manifest 去重，默认只收 `tier=2 / freq=1000 / --no-inherit`，只取目标 chiri DSO 的样本，用未剥离二进制的 `.symtab` 和 `VaddrInFile` 做函数归属，并强制校验 `exe` 指纹、ELF build-id 与 perf.data 的 build-id；输出 LLVM 文本 sample profile 和 `chiri.profdata`。旧 `logd_1122-160240` 作格式回归：9 轮、1357 个目标样本、470 个已符号函数、1 个未命中桶、40 个未命中样本，退出码 0 且 `llvm-profdata show --sample` 可解析；该回归故意使用不同 build 的二进制，只证明链路可运行，不可当正式 profile。`--allow-*` 仅给此类离线格式验证使用。
-- [x] **PGO 构建入口（已落地，待正式 profile 验证）**：`xtask` 新增可选 `CHIRI_PGO_PROFILE=<abs>/chiri.profdata`，仅显式设置时通过 `CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS=-Cprofile-sample-use=...` 注入；未设置时 RUSTFLAGS 与旧版相同，不允许用普通 `RUSTFLAGS` 污染 host build script。验证：xtask 7 个单测通过；用格式回归 profile 对 `aarch64-linux-android` 做 `cargo check` 通过。正式收益仍须用同一未剥离二进制的 build-id、足够样本和同场景 `batt_power_w` / 帧长尾/调度延迟验收。
-- [ ] **四包 PGO 采样基线（2026-12-10 已盘）**：四个外层包按 manifest 去重共 424 轮，全部 `tier=2 / freq=1000 / exe=6134696:1795344756`，累计墙钟约 14.2 h、原始样本约 915.0 MiB；各包分别为 1127 107 轮/296.1 MB、1129 56 轮/150.5 MB、1202 120 轮/213.1 MB、1210 141 轮/299.8 MB。快照中另有两条未登记半截样本（1210 的 1207-010040/1207-115102），由上述归档前封存修正处理；旧样本没有 `fg=` 且带 `--no-inherit` 缺失，离线汇总会拒绝进入正式路径。
+- [ ] **四包 PGO 采样基线（2026-12-10 已盘）**：四个外层包按 manifest 去重共 424 轮，全部 `tier=2 / freq=1000 / exe=6134696:1795344756`，累计墙钟约 14.2 h、原始样本约 915.0 MiB；各包分别为 1127 107 轮/296.1 MB、1129 56 轮/150.5 MB、1202 120 轮/213.1 MB、1210 141 轮/299.8 MB。快照中另有两条未登记半截样本（1210 的 1207-010040/1207-115102），已由归档前封存修正处理；旧样本没有 `fg=` 且带 `--no-inherit` 缺失，离线汇总会拒绝进入正式路径。
 - [ ] **真机验收采样开销（部分已验）**：9 轮 ×61 s 实测 9845 样本 / `lost=0` / 累计 CPU 49.2 s（单核 9.0%）；`logs/pgo` 7.06 MB 经 zstd 后整包日志仅 1.24 MB ⇒ 采样与归档代价可忽略。仍未验：采样时段 `batt_power_w` 与 main tick 间隔长尾；关闭开关（WebUI 保存）后 3 s 内采样进程退出且半截 `perf.data` 被删除。注：上述 9 轮数据是 200 Hz / 60 s 旧参数下的；新参数（1000 Hz / 120 s / 64 MiB）需重新验收一次，尤其是 1210 两处采样中断留下的临时文件。
 - [ ] **采样暴露的三个非编译热点（需拍板）**：① `src/monitor/cpu_monitor.rs:62-64,172` 每秒遍历所有进程所有线程的 `/proc/<pid>/task/<tid>/stat`，占 chiri 自身 CPU **10.8%**（`do_task_stat` 428 + `thread_group_cputime` 324 + `next_tid` + `proc_task_readdir`）；② 唤醒/调度占 **25.3%**（`aff_sample_0..3` + `cpu_monitor` + `fps_probe` + `activity-sample` 各自定时唤醒，`finish_task_switch` 767 + `__schedule` 532）；③ `dumpsys` 子进程占 **6.4%**（每次 activity/window 探测 fork+exec 一次）。三项均属改采样/探测语义，与 `04-hard-lessons.md:38`「热路径值缓存」不同，但需先定口径再动。**2026-11-22 更新**：`schema=latency/1` 取证埋点已落地，三项正式转入本文件「调度时延 / 抖动」小节作为下版本待改项（含判据），不再在此重复裁决。
 
@@ -350,10 +325,8 @@
 
 > 目标口径（用户 2026-11-22 定）：降低**决策时延与抖动**，不是省电——chiri 自身只占单核约 9%（`devimpbin/logd_1122-160240.tar` 9 轮 549s 墙钟 / 49.2 CPU 秒），省电论据弱。带「即将发版」约束，本版**只加零行为影响的计时埋点**，语义改动一律留到下个版本，用新包真机日志定夺；**不做同版本 A/B**，跨版本对比即可（同 SoC + 同 kernel + 同 `exe` 指纹）。
 
-- [x] **决策时延埋点（2026-11-22 落地，未提交）**：新增 `src/chiri/diag_latency.rs`，输出 `schema=latency/1`，写进与 selfcost **同一个** `devimp/selfcost_<ts>.log`（按 `schema=` 分流，60s 一窗、仅诊断会话内累计与落盘，尾窗在诊断关闭/停机时冲刷）。五行一节：`wake` = 调度线程定时唤醒迟到量（实际等待 − 请求等待，**只记超时唤醒**，`requested < 1ms` 的轮次跳过）、`work` = 收事件到下一轮循环开头、`scan_fg` = `fg_thread_max_util` 的逐线程 `/proc` 读取、`scan_procs` = `snapshot_procs`、`probe` = `collect_one` 单次 `dumpsys`。`wake`/`work` 另带慢样本相关性字段 `slow_us=10000 slow= slow_scan= slow_probe= slow_both= slow_neither=`——在**慢事件发生瞬间**读扫描/查询的 in-flight 计数，四类互斥且合计等于 `slow`。分位取直方图上界（50µs~200ms 共 12 档 + 溢出桶），`ovf` = >200ms 样本数。钩子位置：`src/chiri/mod.rs` 的 `last_recv_at` 声明与循环顶 `record_work`、`rx.recv_timeout` 前后的 `wait_started`/`record_wake`、每秒 `tick`（与 `aff_cost_session_tick` 同点）与停机 `tick(false)`；`src/monitor/cpu_monitor.rs` 的 `fg_thread_max_util`/`snapshot_procs`；`src/monitor/window_visibility.rs` 的 `collect_one`。**核验**：`cargo fmt --all --check`、`cargo check -p chiri --offline` 通过，4 个单测通过（桶边界、分位含溢出回落、`MIN_WAIT` 跳过与慢计数拆分、空轨道不落行）。**读法**：`wake` 的 p95/p99 回答「定时唤醒被推迟多久」，`work` 回答「一条事件处理占用调度线程多久」，`slow_scan`/`slow_probe` 回答「慢样本发生时后台探测是否正在跑」——只有后者与前者同向才构成因果线索，**不可把相关性读成因果**。
 - [ ] **待改 1：`/proc` 逐线程扫描（证据最强）**：`src/monitor/cpu_monitor.rs:189` `fg_thread_max_util` 每次 `read_dir("/proc/<pid>/task")` + 逐 TID `read_to_string("/proc/<pid>/task/<tid>/stat")`，在 9 轮采样里占 chiri 自身 CPU **10.8%**（`do_task_stat` 428 + `thread_group_cputime` 324 + `next_tid` + `proc_task_readdir`）。候选改法：改用 eBPF map 的线程级 util（`compute_thread_level_util` 已走 BPF，不读 stat）；**风险**：线程级语义/新线程识别口径可能与 stat 差分不同。判据 = `latency/1` 的 `scan_fg` count/p95 显著下降，且 `wake`/`work` 的 `slow_scan` 占比同步下降；FAS 选线程结果逐场景不变。
 - [ ] **待改 2：`dumpsys` 探测合并**：`activity-sample` 与 `window` 探测各自 fork+exec 一次 `/system/bin/dumpsys`（`window_visibility.rs` 的 `collect_one`，`QUERY_TIMEOUT=800ms`），子进程样本占 6.4%。1214 包 13 个会话记录 149 次 `window query cancelled or timed out`，日志不能区分取消与超时。2026-12-14 先落地保守复用：Activity 采样器仅在窗口探针刚得到同包焦点、观测时间晚于自身上次采样且不超过 1s 时复用；否则仍走原 `dumpsys -t 1 window` 查询。窗口可见性两段查询、800ms 各自超时、采样节奏与未知值回退不变。**尚未完成合并验收**：目标设备 `latency/1` 的 `probe` count/p95 与 `slow_probe` 占比需下降，同时逐条核验 `activity`/`window` 判定一致（含超时、换包、空焦点）；若命中率低，再考虑共享同批完整快照。
 - [ ] **待改 3：定时唤醒合并**：`aff_sample_0..3` 四线程 + `fps_probe` + `activity-sample` + `cpu_monitor` 各自定时唤醒（内核 `finish_task_switch` 767 + `__schedule` 532，占 25.3%）。候选改法：合并到单线程的截止时间队列（事件循环的 `until()` 已是该形态）。判据 = `wake` p95/p99 与 `slow_neither` 占比；**前置条件**：合并不得推迟任何一路的采样时点（逐路时点抖动也要出数）。
-- [x] **待改 4：PGO 采样 `--no-inherit`（2026-12-10 已落地，待新包验收）**：`src/pgo.rs` 的 `cpu-cycles` record 已加 `--no-inherit`，只保留 daemon 自身热度；旧样本里的 `dumpsys` 子进程约 6.4% 由离线工具按 DSO 过滤，新样本在采样端即不混入。`dumpsys` 的真实 CPU 成本继续由 `probe` 轨道的墙钟观察。
 - **口径约束**：改任何一项都必须保持「决策签名 / 采样频率 / 字段数不减」；禁止并行/交错 A/B；验收只认跨版本同场景的 `latency/1` 分位 + `slow_*` 占比，**不能用 main tick 行间隔代替**事件入队到处理的墙钟。
 
