@@ -4,8 +4,10 @@
 //! - 模型：纯 Rust 微型 MLP（45 维归一化特征 → 8 个 tanh 隐单元 → 7 个 tanh 输出），权重编译期内嵌于
 //!   `module/config/normal/ai_model.yaml`，推理约数微秒级；复用 scheduler_ipc 现有遥测/负载缓存（控制能力 500ms、
 //!   影子观察亮屏 1s、息屏 5s），不新增采样线程或 sysfs 采样节点。
-//!   当前权重是 v0.2 人工先验（非训练产物），不等同于真正意义上的 AI 模型；测试版仅在用户授权的
-//!   CLG-EEM 范围内做受限控制观察，Tuned/FAS 仍关闭。
+//!   当前权重为 `ChiRiPluma`：保留 v0.2 人工先验的 `b1/w1/w2`，仅用 70008（SM8550）
+//!   188,945 条 `ctl=true` 样本对输出层 `b2` 做分布零偏校准（`scripts/devimp/dvai.py --calibrate`）；
+//!   不是训练产物，不等同于真正意义上的 AI 模型。测试版仅在用户授权的 CLG-EEM 范围内做受限控制观察，
+//!   Tuned/FAS 仍关闭。
 //! - 输入：模式/前台/屏幕状态、温度/热 cap、PSI、GPU/电池、逐核 util、BPF 统计、FAS 控制器快照、CLG/Tuned 有效参数、
 //!   EEM 曲线与亲和配置（EEM 滞回只读配置基线，不读含 AI 偏置的 effective）、activity 覆盖开关、分簇负载、
 //!   充放电状态与跨 tick 时间特征。
