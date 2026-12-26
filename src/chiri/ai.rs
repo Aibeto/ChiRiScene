@@ -1620,7 +1620,7 @@ mod tests {
     #[test]
     fn embedded_config_enables_only_clg_eem_pilot() {
         let mut rt = runtime();
-        assert_eq!(rt.model_id(), "chiri-ai-v0.3-calibrated");
+        assert_eq!(rt.model_id(), "ChiRiPluma");
         assert!(rt.shadow_enabled());
         assert!(rt.control_enabled());
         assert_eq!(rt.preference_offset(), 0);
@@ -1778,7 +1778,7 @@ model:
         let v: serde_json::Value = serde_json::from_str(&line).expect("valid json");
         assert_eq!(v["v"], SCHEMA_VERSION);
         assert_eq!(v["ctl"], false);
-        assert_eq!(v["model"], "chiri-ai-v0.3-calibrated");
+        assert_eq!(v["model"], "ChiRiPluma");
         assert_eq!(v["pref"], 3);
         assert!(v["in"].is_object());
         assert!(v["f"].is_array());

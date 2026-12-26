@@ -42,7 +42,7 @@ class DvaiTests(unittest.TestCase):
 
     def test_load_repo_model_and_forward_is_bounded(self):
         model = dvai.load_model(dvai.DEFAULT_MODEL)
-        self.assertEqual(model["id"], "chiri-ai-v0.3-calibrated")
+        self.assertEqual(model["id"], "ChiRiPluma")
         self.assertEqual(len(model["b2"]), len(dvai.OUTPUT_NAMES))
         self.assertTrue(all(math.isfinite(v) and -1.0 < v < 1.0
                             for v in dvai.forward(model, [0.0] * model["input_dim"])))
