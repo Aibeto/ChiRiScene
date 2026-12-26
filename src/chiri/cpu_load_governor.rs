@@ -614,7 +614,8 @@ impl CoreGroupWorker {
 
         // 负载平滑（EMA，util_smoothing=1.0 关闭，语义同 tuned）：抑制抖动负载下 max_util 大幅摆动导致的决策翻摆与 scaling_max_freq 高频改写
         // main_ 的 max_util 列刻意写平滑前原始值，离线回放可自行试验系数
-        let smoothed = if self.eff_cfg.util_smoothing >= 0.999 || self.cluster.ema_util < 0.0 {
+        let first_sample = self.cluster.ema_util < 0.0;
+        let smoothed = if self.eff_cfg.util_smoothing >= 0.999 || first_sample {
             raw_util
         } else {
             self.eff_cfg.util_smoothing * raw_util
@@ -654,8 +655,12 @@ impl CoreGroupWorker {
             self.cluster.steady_streak = 0;
         }
 
-        // 尖峰抑制：单 tick 跳升超过阈值时衰减其增量
-        let util = if smoothed > self.cluster.last_util + self.eff_cfg.spike_jump_threshold {
+        // [spike_first_sample] 尖峰抑制：单 tick 跳升超过阈值时衰减其增量。
+        // `last_util` 在新建 Worker / 换包后尚未建立；首拍不能把「0 → 0.96」误判成
+        // 孤立尖峰，否则会把真实高负载压到 0.1 并触发一次降频回弹。
+        let util = if !first_sample
+            && smoothed > self.cluster.last_util + self.eff_cfg.spike_jump_threshold
+        {
             self.cluster.last_util + (smoothed - self.cluster.last_util) * self.eff_cfg.spike_decay
         } else {
             smoothed
@@ -2013,6 +2018,40 @@ mod tests {
         assert_f32_eq(w.dev_tgt_perf, 0.945);
         assert_eq!(w.cluster.up_wait, 1);
         assert_eq!(w.cluster.down_wait, 0);
+    }
+
+    #[test]
+    fn clg_first_sample_is_not_trimmed_as_spike() {
+        let mut cfg = clg_cfg(0, 0.80, 0.90, 20);
+        cfg.util_smoothing = 0.5;
+        cfg.headroom_factor = 1.0;
+        cfg.headroom_ramp = 0.08;
+        cfg.spike_jump_threshold = 0.50;
+        cfg.spike_decay = 0.10;
+        let mut w = test_worker(cfg, vec![0, 1, 2], 0.35, 0.0);
+        w.cluster.ema_util = -1.0;
+        w.on_load_update(&[0.96, 0.96, 0.96]);
+        assert_f32_eq(w.dev_tgt_perf, 0.96);
+        assert_ne!(w.dev_decision, "down");
+        assert_eq!(w.cluster.down_wait, 0);
+        assert!(w.cluster.current_perf > 0.35);
+    }
+
+    #[test]
+    fn clg_fg_reset_first_sample_is_not_trimmed_as_spike() {
+        let mut cfg = clg_cfg(0, 0.80, 0.90, 20);
+        cfg.util_smoothing = 0.5;
+        cfg.headroom_factor = 1.0;
+        cfg.headroom_ramp = 0.08;
+        cfg.spike_jump_threshold = 0.50;
+        cfg.spike_decay = 0.10;
+        let mut w = test_worker(cfg, vec![0, 1, 2], 0.35, 0.0);
+        w.on_load_update(&[0.20, 0.20, 0.20]);
+        w.reset_load_state();
+        w.on_load_update(&[0.96, 0.96, 0.96]);
+        assert_f32_eq(w.dev_tgt_perf, 0.96);
+        assert_ne!(w.dev_decision, "down");
+        assert!(w.cluster.current_perf > 0.35);
     }
 
     #[test]
