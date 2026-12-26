@@ -1,7 +1,7 @@
 id=chiri
 name=ChiRiScene
-version=#7 Camellia 山茶花
-versionCode= 70008
+version=#8 Halley's 哈雷彗星
+versionCode= 80000
 author=Aibeto
-description=ChiRi Schedule 千漓调度
+description=ChiRiScene 千漓调度 \n MLP: ChiRiPluma
 # updateJson=https://raw.githubusercontent.com/Aibeto/ChiRiScene/updatepush/update.json
