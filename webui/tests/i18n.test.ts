@@ -51,6 +51,7 @@ describe('文案完整性', () => {
       'vector',
       'down',
       'fas',
+      'faps',
       'special',
       'unknown'
     ]) {

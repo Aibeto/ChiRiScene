@@ -217,6 +217,8 @@ describe('模式派生', () => {
 
   it('fas 与特调模式分别归类（特调需命中所见模式集合）', () => {
     expect(describeMode('fas', special).kind).toBe('fas')
+    expect(describeMode('faps', special).kind).toBe('fas')
+    expect(describeMode('faps', special).labelKey).toBe('mode.faps')
     expect(describeMode('akmode', special).kind).toBe('special')
   // 正则条目的特调模式 UI 不可见 → 归为未知，不猜成特调
     expect(describeMode('secretmode', special).kind).toBe('unknown')

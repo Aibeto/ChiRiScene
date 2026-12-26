@@ -33,7 +33,7 @@ OUTPUT_NAMES = [
     "eem_hysteresis_delta",
 ]
 OUTPUT_PERF_DIRECTION = (-1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0)
-ALLOWED_CONTROL_MODES = {"default", "reduce", "boost", "playback", "akmode", "fas"}
+ALLOWED_CONTROL_MODES = {"default", "reduce", "boost", "playback", "akmode", "fas", "faps"}
 REQUIRED_KEYS = {"v", "ts", "seq", "model", "in", "f", "y", "p", "ctl", "us"}
 
 

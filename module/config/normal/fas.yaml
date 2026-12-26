@@ -23,3 +23,5 @@ fas:
     com.tencent.lolm: lolm
     # 三角洲行动（UE4 战术射击）
     com.tencent.tmgp.dfm: dfm
+    # 少女前线2：追放（日志包 1222-232612 实际包名；游戏内可选帧率待同版本上机确认）
+    com.Sunborn.SnqxExilium: snqx

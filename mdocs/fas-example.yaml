@@ -63,6 +63,10 @@ fas_rules:
   perf_init: 0.45 # 接管/冷启动后的初始性能
   perf_cold_boot: 0.85 # 冷启动（首次进入游戏）3.5s 内的高性能
   freq_hysteresis: 0.015 # 频率迟滞带（防抖动）
+  # FAPS 零掉帧分支（缺省 false）：开启后 determine_mode 报告为 faps，有效地板固定为
+  # perf_cold_boot，禁止性能不足降档、稳态衰减与 util 目标偏移；超预算帧持续抬频，
+  # 严重缺口直接抬到 perf_ceil（内核热限频仍优先）
+  faps: false
 
   # ── 重帧 / 加载检测（读条/过图）────────────────────────────
   heavy_frame_threshold_ms: 150.0 # 单帧超过此值视为重帧

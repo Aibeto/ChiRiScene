@@ -250,6 +250,9 @@ fas-capacity-probe-failed = [FAS] capacity auto-probe failed, falling back to ma
 fas-policy-init = [FAS] P{ $pid } { $min }-{ $max } MHz | w={ $weight }
 fas-init-summary = [FAS] init | { $fps }fps margin:{ $margin } clusters:{ $clusters } P:{ $perf } profiles:{ $profiles }
 fas-perf-lock = [FAS] performance-first tier armed: every cluster locked to max frequency, PID/steady-decay/util-cap bypassed (power ignored, kernel thermal still applies)
+fas-faps-enabled = [FAS] FAPS zero-drop branch armed: high floor, no perf-shortfall downgrade, no steady decay/util target offset, frame deficits keep boosting
+fas-faps-boost = [FAS] FAPS frame-drop boost: P -> { $perf } | frame { $ms }ms / budget { $budget }ms | avg:{ $avg }
+fas-faps-crit = [FAS] FAPS severe drop, jumping to perf ceiling: P -> { $perf } | frame { $ms }ms / budget { $budget }ms | avg:{ $avg }
 fas-app-switch = [FAS] app switch ({ $ms }ms) | P -> { $perf }
 fas-loading-start = [FAS] entering loading state ({ $frames } frames, { $ms }ms) | P { $old_perf } -> { $new_perf }
 fas-loading-exit = [FAS] exit loading state | P -> { $perf }
@@ -290,7 +293,7 @@ fas-frame-dropped = [FAS] frame sample dropped: { $ms }ms ({ $reason })
 
 # --- FAS (whitelist / scheduler integration) ---
 main-fas-whitelist-exported = [Main] exported { $count } FAS whitelist entries to fas_whitelist.yaml
-app-detect-fas-fallback = [AppDetect] foreground app hit FAS whitelist, entering FAS mode: { $pkg }
+app-detect-fas-fallback = [AppDetect] foreground app hit FAS whitelist, entering { $mode } mode: { $pkg }
 app-detect-pkg-normalized = [AppDetect] foreground name has a sub-process suffix, normalized to the base package: { $pkg } -> { $base }
 rule-key-normalized = [Rules] rule key has a sub-process suffix, treated as its base package: { $key } -> { $base }
 rule-key-conflict = [Rules] normalized rule key conflicts with an existing base-package rule, the latter wins: { $key } -> { $base }

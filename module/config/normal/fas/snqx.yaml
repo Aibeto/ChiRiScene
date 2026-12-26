@@ -1,0 +1,18 @@
+# snqx.yaml: [fas-rules]
+# FAS 配置：com.Sunborn.SnqxExilium（少女前线2：追放）
+# 日志包 1222-232612（sm8750 / 2410DPN6CC）：14m18s 全在 mode=default，
+# 858 snap / 7,979 tick，4.90W、CPU 62.3°C、GPU busy 均值 51.8%，此前无 FAS/FPS 采集；
+# 游戏内可选帧率未确认，先按移动端常见的 30/60 接入；若同版本确认有 90/120 档，
+# 需在 fps_gears 与 target_fps 两处同步追加并复测，避免把不存在的档写进策略。
+fas_rules:
+  faps: true
+  fps_gears: [30.0, 45.0, 60.0, 120.0]
+  fps_margin: 3.0
+  per_app_profiles:
+    com.Sunborn.SnqxExilium:
+      target_fps: [30.0, 45.0, 60.0, 120.0]
+      fps_margin: 3.0
+  perf_init: 0.50
+  migration_cost_ns: 400000
+  # FAS 电池温度护栏关闭；SoC thermal 仍保留内核级保护。
+  core_temp_threshold: 0.0

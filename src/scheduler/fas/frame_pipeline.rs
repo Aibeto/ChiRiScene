@@ -32,7 +32,13 @@ impl FasController {
             return false;
         }
         self.reset_runtime();
-        self.perf_index = self.cfg.app_switch_resume_perf;
+        self.perf_index = if self.cfg.faps {
+            self.cfg
+                .app_switch_resume_perf
+                .max(self.effective_perf_floor())
+        } else {
+            self.cfg.app_switch_resume_perf
+        };
         self.gear_dampen_frames =
             scale_frames(self.cfg.gear_dampen_frames, self.current_target_fps);
         self.post_loading_downgrade_guard = self.cfg.post_loading_downgrade_guard;
@@ -167,7 +173,8 @@ impl FasController {
     pub(super) fn apply_steady_decay(&mut self, avg_fps: f32) {
         // [perf_lock] 锁频档不做稳态衰减：下调的 perf 会被 apply_freqs 覆盖回 perf_ceil，
         // 但内部状态与 fas-tick-log 会显示一条假的下降轨迹，直接跳过
-        if self.cfg.perf_lock {
+        // [faps] 零掉帧分支也不做稳态衰减，避免正常帧期间主动下探导致下一次卡顿
+        if self.cfg.perf_lock || self.cfg.faps {
             return;
         }
         let floor = self.effective_perf_floor();
@@ -443,7 +450,8 @@ impl FasController {
         self.log_counter = self.log_counter.wrapping_add(1);
         if self.log_counter % 30 == 0 && log::log_enabled!(log::Level::Debug) {
             let eff_target = self.effective_target_fps();
-            let ema_err = 1000.0 / (eff_target - self.fps_margin).max(1.0) - self.ema_actual_ms;
+            let ema_err =
+                1000.0 / (eff_target - self.effective_fps_margin()).max(1.0) - self.ema_actual_ms;
             let inst_err = 1000.0 / eff_target.max(1.0) - actual_ms;
             debug!(
                 "{}",

@@ -1,6 +1,6 @@
 // mode.ts: [catalog] [derive]
 import { DOWN_WORD } from '@/data/down'
-// 模式派生事实来源 src/monitor/app_detect.rs::determine_mode：fas（白名单命中且应用配置可解析）
+// 模式派生事实来源 src/monitor/app_detect.rs::determine_mode：fas / faps（白名单命中且应用配置可解析，faps 为 FAPS 零掉帧分支）
 // → 特调白名单 fallback → app_modes → global_mode；只有 reduce/default/boost/vector 在 daemon 注册为 CLG 档，特调模式名由 special_tuned.yaml 定义，未注册字面值归为 unknown
 
 // [catalog]
@@ -94,6 +94,15 @@ export function describeMode(id: string, specialModes?: ReadonlySet<string>): Mo
       kind: 'fas',
       signal: 'accent',
       labelKey: 'mode.fas',
+      descKey: ''
+    }
+  }
+  if (mode === 'faps') {
+    return {
+      id: mode,
+      kind: 'fas',
+      signal: 'accent',
+      labelKey: 'mode.faps',
       descKey: ''
     }
   }

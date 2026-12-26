@@ -1,6 +1,6 @@
 //! pid_jank.rs: [boost] [pid-jank]
 
-use log::{debug, warn};
+use log::{debug, info, warn};
 
 use crate::fluent_args;
 use crate::i18n::t_with_args;
@@ -36,11 +36,74 @@ impl FasController {
         // [动态 PID] PID 用 util 偏移后的有效 target 算 budget，齿轮判断仍用原始 target
         let eff_target = self.effective_target_fps();
         let budget_ms = 1000.0 / eff_target.max(1.0);
-        let ema_budget = 1000.0 / (eff_target - self.fps_margin).max(1.0);
+        let margin = self.effective_fps_margin();
+        let ema_budget = 1000.0 / (eff_target - margin).max(1.0);
 
         let ema_err = ema_budget - self.ema_actual_ms;
         let inst_err = budget_ms - actual_ms;
         let old_perf = self.perf_index;
+
+        // FAPS 零容忍掉帧：任何超过目标帧预算的偏移立即抬高 perf，并进入恢复保护期；
+        // 不等待常规 heavy/crit 阈值，也不允许降档或稳态衰减吸收掉帧。
+        if self.cfg.faps {
+            let avg_fps = self.fps_window.mean();
+            let over_budget = actual_ms > budget_ms
+                || self.ema_actual_ms > budget_ms
+                || (self.fps_window.count() >= 8 && avg_fps < self.current_target_fps - 0.5);
+            if over_budget {
+                let severe = actual_ms > budget_ms * 1.35
+                    || (self.fps_window.count() >= 8 && avg_fps < self.current_target_fps * 0.85);
+                let new_episode = self.jank_cooldown == 0 && self.post_jank_guard_frames == 0;
+                let rescue = if severe {
+                    ceil
+                } else {
+                    let deficit = ((actual_ms - budget_ms) / budget_ms).max(0.0);
+                    let boost_step = (0.03 + deficit * 0.25).clamp(0.03, 0.10);
+                    (self.perf_index + boost_step)
+                        .max(self.cfg.perf_cold_boot)
+                        .clamp(floor, ceil)
+                };
+                self.perf_index = self.perf_index.max(rescue).clamp(floor.min(ceil), ceil);
+                self.cancel_boost();
+                self.jank_streak = self.jank_streak.saturating_add(1);
+                self.consecutive_normal_frames = 0;
+                self.jank_cooldown = scale_frames(
+                    self.cfg.jank_cooldown_frames.saturating_mul(3),
+                    self.current_target_fps,
+                );
+                self.target_fps_offset = 0.0;
+                self.util_sample_timer = std::time::Instant::now();
+                self.post_jank_perf_floor = self
+                    .post_jank_perf_floor
+                    .max(self.cfg.perf_cold_boot.clamp(floor, ceil));
+                self.post_jank_guard_frames = self
+                    .post_jank_guard_frames
+                    .max(scale_frames(60, self.current_target_fps));
+                self.floor_stuck_frames = 0;
+                if new_episode {
+                    let key = if severe {
+                        "fas-faps-crit"
+                    } else {
+                        "fas-faps-boost"
+                    };
+                    let msg = t_with_args(
+                        key,
+                        &fluent_args!(
+                            "perf" => format!("{:.2}", self.perf_index),
+                            "ms" => format!("{:.2}", actual_ms),
+                            "budget" => format!("{:.2}", budget_ms),
+                            "avg" => format!("{:.1}", avg_fps)
+                        ),
+                    );
+                    if severe {
+                        warn!("{}", msg);
+                    } else {
+                        info!("{}", msg);
+                    }
+                }
+                return if severe { "faps-crit" } else { "faps-boost" };
+            }
+        }
 
         let crit_ratio = (0.40 + (1.0 - norm) * 0.60).clamp(0.40, 0.80);
         let crit_ms = budget_ms * crit_ratio;
@@ -122,7 +185,9 @@ impl FasController {
             };
             let raw = self.pid.compute(ema_err, inst_err, norm, pid_util);
             if raw > 0.0 {
-                let d = if self.downgrade_boost_active {
+                let faps_guard =
+                    self.cfg.faps && (self.jank_cooldown > 0 || self.post_jank_guard_frames > 0);
+                let d = if self.downgrade_boost_active || faps_guard {
                     0.0
                 } else {
                     1.0

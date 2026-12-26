@@ -69,6 +69,11 @@ impl FasController {
         self.cfg.pid = new_rules.pid.clone();
         self.cfg.fps_margin = new_rules.fps_margin.clone();
         self.cfg.util_cap_divisor = new_rules.util_cap_divisor;
+        let faps_changed = self.cfg.faps != new_rules.faps;
+        self.cfg.faps = new_rules.faps;
+        if faps_changed && self.cfg.faps {
+            info!("{}", t("fas-faps-enabled"));
+        }
         // [perf_lock] 锁频档随配置热更立即生效：改配置不该等重启；关闭时不打点（日志里 P 会自己动回去）
         let perf_lock_changed = self.cfg.perf_lock != new_rules.perf_lock;
         self.cfg.perf_lock = new_rules.perf_lock;
@@ -198,7 +203,13 @@ impl FasController {
         // 热降频检测：fg_util 骤降但 perf_index 高说明内核在限频，util 数据不可信
         let thermal_suspected = self.ema_fg_util < 0.25 && self.perf_index > 0.50;
 
-        if !load_only && !in_jank && !near_floor && !thermal_suspected && self.ema_fg_util > 0.05 {
+        if !self.cfg.faps
+            && !load_only
+            && !in_jank
+            && !near_floor
+            && !thermal_suspected
+            && self.ema_fg_util > 0.05
+        {
             let divisor = self.cfg.util_cap_divisor.max(0.1);
             let util_cap = (self.ema_fg_util / divisor).clamp(0.40, 1.0);
             if effective_perf > util_cap {
@@ -513,6 +524,9 @@ impl FasController {
         // 排障时要能一眼看出这是配置意图而不是 PID 失效
         if self.cfg.perf_lock {
             info!("{}", t("fas-perf-lock"));
+        }
+        if self.cfg.faps {
+            info!("{}", t("fas-faps-enabled"));
         }
     }
 

@@ -21,7 +21,7 @@ class AccountingTests(unittest.TestCase):
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name)
 
-    def write_status(self, batch="x_1006-180717", count=30, energy=True):
+    def write_status(self, batch="x_1006-180717", count=30, energy=True, mode="fas"):
         directory = self.root / batch
         directory.mkdir(exist_ok=True)
         path = directory / "status.csv"
@@ -34,7 +34,7 @@ class AccountingTests(unittest.TestCase):
             for index in range(count):
                 row = dict.fromkeys(columns, "-")
                 row.update(timestamp=f"00:00:{index:02d}.000", type="snap",
-                           mode="fas", package="game", charge="discharging",
+                           mode=mode, package="game", charge="discharging",
                            screen_prop="2", batt_power_w=str(2 + index / 10))
                 if energy:
                     row.update(cpu_dyn_w=str(1 + index / 10), resid_w="1")
@@ -92,6 +92,11 @@ class AccountingTests(unittest.TestCase):
         lines, summary = dvstatus.status_report([str(path)])
         self.assertNotIn("FAS 从未接管", "\n".join(lines))
         self.assertIn("mode=fas", "\n".join(lines))
+
+    def test_faps_samples_count_as_fas_family(self):
+        path = self.write_status(mode="faps")
+        lines, _ = dvstatus.status_report([str(path)])
+        self.assertIn("mode=fas/faps 样本: 30", "\n".join(lines))
 
     def test_restart_dedup(self):
         path = self.root / "daemon.log"

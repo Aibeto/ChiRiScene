@@ -250,6 +250,9 @@ fas-capacity-probe-failed = [FAS] capacity 权重自动探测失败，回退手�
 fas-policy-init = [FAS] P{ $pid } { $min }-{ $max } MHz | 权重={ $weight }
 fas-init-summary = [FAS] 初始化 | { $fps }fps 冗余:{ $margin } 集群:{ $clusters } P:{ $perf } 配置数:{ $profiles }
 fas-perf-lock = [FAS] 性能优先档已启用：各簇锁定最高频，PID/稳态衰减/软封顶全部旁路（忽略功耗，仅内核热限频仍可压）
+fas-faps-enabled = [FAS] FAPS 零掉帧分支已启用：高地板、性能不足不降档、不做稳态衰减/util 目标偏移，帧缺口持续抬频
+fas-faps-boost = [FAS] FAPS 掉帧保帧: P -> { $perf } | 帧 { $ms }ms / 预算 { $budget }ms | 平均帧:{ $avg }
+fas-faps-crit = [FAS] FAPS 严重掉帧，直达性能上限: P -> { $perf } | 帧 { $ms }ms / 预算 { $budget }ms | 平均帧:{ $avg }
 fas-app-switch = [FAS] 应用切换 ({ $ms }ms) | P -> { $perf }
 fas-loading-start = [FAS] 进入加载状态 ({ $frames } 帧, { $ms }ms) | P { $old_perf } -> { $new_perf }
 fas-loading-exit = [FAS] 退出加载状态 | P -> { $perf }
@@ -290,7 +293,7 @@ fas-frame-dropped = [FAS] 帧样本被丢弃: { $ms }ms ({ $reason })
 
 # --- FAS（白名单/调度集成）---
 main-fas-whitelist-exported = [Main] 已导出 { $count } 个 FAS 白名单条目到 fas_whitelist.yaml
-app-detect-fas-fallback = [AppDetect] 前台应用命中 FAS 白名单，进入 FAS 模式: { $pkg }
+app-detect-fas-fallback = [AppDetect] 前台应用命中 FAS 白名单，进入 { $mode } 模式: { $pkg }
 app-detect-pkg-normalized = [AppDetect] 前台名含子进程后缀，已归一到主包名: { $pkg } -> { $base }
 rule-key-normalized = [Rules] 规则键含子进程后缀，已按主包名处理: { $key } -> { $base }
 rule-key-conflict = [Rules] 规则键归一后与已有主包名规则冲突，保留后者: { $key } -> { $base }

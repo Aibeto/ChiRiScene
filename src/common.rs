@@ -1020,6 +1020,13 @@ pub fn fas_app_config(name: &str) -> Option<&'static crate::fas_types::FasRulesC
         .get(name)
 }
 
+/// 白名单包对应的运行模式：配置启用 `faps` 时归入 FAPS 零掉帧分支，否则保持普通 FAS。
+pub fn fas_mode_for_package(pkg: &str) -> Option<&'static str> {
+    let name = fas_whitelist_entry(pkg)?;
+    let cfg = fas_app_config(name)?;
+    Some(if cfg.faps { "faps" } else { "fas" })
+}
+
 /// FAS 是否可用：总开关开启（meta.yaml fas_enabled）、白名单非空且至少一个应用配置解析成功
 pub fn fas_available() -> bool {
     if !fas_enabled() {
@@ -1035,9 +1042,9 @@ pub fn fas_available() -> bool {
     FAS_APP_CONFIGS.get().map_or(false, |m| !m.is_empty())
 }
 
-/// 模式名是否为 FAS
+/// 模式名是否为 FAS 家族（含 FAPS 分支）
 pub fn is_fas_mode(mode: &str) -> bool {
-    mode == "fas"
+    matches!(mode, "fas" | "faps")
 }
 
 // 线程亲和黑名单（src/chiri/affinity_blacklist.yaml，编译期嵌入，用户/WebUI 不可修改，独立成文件便于维护）命中黑名单的进程：全部线程保持全核运行，
@@ -2192,5 +2199,51 @@ mod special_tuned_tests {
             "B 站必须让位给 rules.yaml 的浏览/搜索 activity 规则"
         );
         assert_eq!(hit.fallback, "playback");
+    }
+}
+
+#[cfg(test)]
+mod fas_whitelist_tests {
+    use super::*;
+
+    /// 白名单每个包都必须有可解析的 per-app 配置与至少一个目标档，防止新增应用漏建 yaml 或改坏包名。
+    #[test]
+    fn bundled_whitelist_entries_resolve_valid_app_configs() {
+        for (pkg, name) in fas_whitelist() {
+            let cfg = fas_app_config(name)
+                .unwrap_or_else(|| panic!("FAS 白名单 {pkg} -> {name} 缺少可解析配置"));
+            assert!(!cfg.fps_gears.is_empty(), "{name}.fps_gears 不能为空");
+            let profile = cfg
+                .per_app_profiles
+                .get(pkg)
+                .unwrap_or_else(|| panic!("{name}.yaml 缺少 {pkg} 的 per_app_profiles"));
+            let targets = profile
+                .target_fps
+                .as_ref()
+                .unwrap_or_else(|| panic!("{name}.yaml 的 {pkg} 缺少 target_fps"));
+            assert!(
+                !targets.is_empty(),
+                "{name}.yaml 的 {pkg} target_fps 不能为空"
+            );
+        }
+    }
+
+    #[test]
+    fn faps_apps_report_faps_branch_mode() {
+        for pkg in [
+            "com.tencent.tmgp.dfm",
+            "com.idreamsky.klbqm",
+            "com.Sunborn.SnqxExilium",
+        ] {
+            assert_eq!(
+                fas_mode_for_package(pkg),
+                Some("faps"),
+                "{pkg} 必须启用 FAPS 分支"
+            );
+        }
+        assert_eq!(fas_mode_for_package("com.hypergryph.endfield"), Some("fas"));
+        assert!(is_fas_mode("fas"));
+        assert!(is_fas_mode("faps"));
+        assert!(!is_fas_mode("default"));
     }
 }
